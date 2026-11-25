@@ -9,7 +9,7 @@ import LanguageSelector from '../components/ui/LanguageSelector';
 
 // Raw axios instance for public unauthenticated endpoints
 const publicAxios = axios.create({
-    baseURL: import.meta.env.VITE_API_URL || 'https://gatevault.onrender.com/api/',
+    baseURL: import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api/',
     headers: { 'Content-Type': 'application/json' }
 });
 
@@ -104,15 +104,79 @@ const Register = () => {
             .catch(err => console.error("Could not load towers:", err));
     }, []);
 
+    // Helper to safely parse floor number from flat object
+    const getFlatFloorNumber = (flat) => {
+        if (flat.floor_number !== null && flat.floor_number !== undefined && !isNaN(flat.floor_number)) {
+            return Number(flat.floor_number);
+        }
+        if (!flat.number) return 1;
+        const clean = String(flat.number).trim().toUpperCase();
+        if (clean.includes('G') || clean.startsWith('GROUND')) return 0;
+        const digitsMatch = clean.match(/\d+/);
+        if (digitsMatch) {
+            const digits = digitsMatch[0];
+            if (digits.length >= 3) {
+                return parseInt(digits.slice(0, -2), 10);
+            }
+            return parseInt(digits, 10);
+        }
+        return 1;
+    };
+
     // Load available floors dynamically when Tower changes
     useEffect(() => {
         if (formData.tower) {
             setLoadingFloors(true);
+            setFloors([]);
+            // Primary: fetch from flats/floors/?tower=
             publicAxios.get(`flats/floors/?tower=${formData.tower}`)
-                .then(res => setFloors(res.data))
+                .then(res => {
+                    if (res.data && Array.isArray(res.data) && res.data.length > 0) {
+                        setFloors(res.data);
+                    } else {
+                        // Fallback: derive unique floors from flats endpoint
+                        return publicAxios.get(`flats/?tower=${formData.tower}`)
+                            .then(flatRes => {
+                                const derived = [];
+                                const seen = new Set();
+                                (flatRes.data || []).forEach(f => {
+                                    const fn = getFlatFloorNumber(f);
+                                    if (!seen.has(fn)) {
+                                        seen.add(fn);
+                                        derived.push({
+                                            floor_number: fn,
+                                            floor_name: f.floor_name || (fn === 0 ? 'Ground Floor' : (fn === 1 ? '1st Floor' : (fn === 2 ? '2nd Floor' : (fn === 3 ? '3rd Floor' : `${fn}th Floor`))))
+                                        });
+                                    }
+                                });
+                                derived.sort((a, b) => a.floor_number - b.floor_number);
+                                setFloors(derived);
+                            });
+                    }
+                })
                 .catch(err => {
-                    console.error("Could not load floors:", err);
-                    setFloors([]);
+                    console.error("Could not load floors from endpoint, attempting fallback:", err);
+                    publicAxios.get(`flats/?tower=${formData.tower}`)
+                        .then(flatRes => {
+                            const derived = [];
+                            const seen = new Set();
+                            (flatRes.data || []).forEach(f => {
+                                const fn = getFlatFloorNumber(f);
+                                if (!seen.has(fn)) {
+                                    seen.add(fn);
+                                    derived.push({
+                                        floor_number: fn,
+                                        floor_name: f.floor_name || (fn === 0 ? 'Ground Floor' : (fn === 1 ? '1st Floor' : (fn === 2 ? '2nd Floor' : (fn === 3 ? '3rd Floor' : `${fn}th Floor`))))
+                                    });
+                                }
+                            });
+                            derived.sort((a, b) => a.floor_number - b.floor_number);
+                            setFloors(derived);
+                        })
+                        .catch(fallbackErr => {
+                            console.error("Failed to load floors fallback:", fallbackErr);
+                            setFloors([]);
+                        });
                 })
                 .finally(() => setLoadingFloors(false));
         } else {
@@ -122,13 +186,33 @@ const Register = () => {
 
     // Load available flats dynamically when Tower and Floor are selected
     useEffect(() => {
-        if (formData.tower && formData.floor !== '') {
+        if (formData.tower && formData.floor !== '' && formData.floor !== null && formData.floor !== undefined) {
             setLoadingFlats(true);
+            setFlats([]);
             publicAxios.get(`flats/?tower=${formData.tower}&floor=${formData.floor}`)
-                .then(res => setFlats(res.data))
+                .then(res => {
+                    if (res.data && Array.isArray(res.data) && res.data.length > 0) {
+                        setFlats(res.data);
+                    } else {
+                        // Fallback: fetch all flats for tower and filter client-side
+                        publicAxios.get(`flats/?tower=${formData.tower}`)
+                            .then(flatRes => {
+                                const targetFloor = parseInt(formData.floor, 10);
+                                const filtered = (flatRes.data || []).filter(f => getFlatFloorNumber(f) === targetFloor);
+                                setFlats(filtered);
+                            })
+                            .catch(() => setFlats([]));
+                    }
+                })
                 .catch(err => {
-                    console.error("Could not load flats:", err);
-                    setFlats([]);
+                    console.error("Could not load flats from endpoint, attempting fallback:", err);
+                    publicAxios.get(`flats/?tower=${formData.tower}`)
+                        .then(flatRes => {
+                            const targetFloor = parseInt(formData.floor, 10);
+                            const filtered = (flatRes.data || []).filter(f => getFlatFloorNumber(f) === targetFloor);
+                            setFlats(filtered);
+                        })
+                        .catch(() => setFlats([]));
                 })
                 .finally(() => setLoadingFlats(false));
         } else {
@@ -468,43 +552,78 @@ const Register = () => {
 
                         {/* Residential Address: Tower -> Floor -> Flat Number */}
                         <div className="p-3 bg-light rounded-3 mb-4 border">
-                            <div className="fw-semibold small text-dark mb-2 d-flex align-items-center gap-2">
-                                <i className="bi bi-buildings text-primary"></i> {t('auth.residential_address', 'Residential Address')}
+                            <div className="fw-semibold small text-dark mb-2 d-flex align-items-center justify-content-between">
+                                <span className="d-flex align-items-center gap-2">
+                                    <i className="bi bi-buildings text-primary"></i> {t('auth.residential_address', 'Residential Address')}
+                                </span>
+                                {formData.tower && formData.floor !== '' && formData.flat_id && (
+                                    <span className="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25 py-1 px-2 fw-medium" style={{ fontSize: '0.72rem' }}>
+                                        <i className="bi bi-check-circle-fill me-1"></i> Address Selected
+                                    </span>
+                                )}
                             </div>
                             <div className="row g-2">
-                                <div className="col-12 col-md-4">
-                                    <label className="form-label small fw-semibold text-dark mb-1">
+                                {/* 1. Tower Dropdown */}
+                                <div className="col-12 col-sm-4">
+                                    <label className="form-label small fw-semibold text-dark mb-1 d-block text-truncate">
                                         1. {t('common.tower', 'Tower')} <span className="text-danger">*</span>
                                     </label>
                                     <select 
-                                        className="form-select bg-white py-2" 
+                                        className="form-select bg-white py-2 text-dark shadow-sm"
+                                        style={{
+                                            fontSize: '0.84rem',
+                                            paddingLeft: '0.65rem',
+                                            paddingRight: '1.75rem',
+                                            border: '1px solid #ced4da',
+                                            borderRadius: '0.375rem',
+                                            cursor: 'pointer'
+                                        }}
                                         required 
                                         value={formData.tower} 
-                                        onChange={e => setFormData({
-                                            ...formData, 
-                                            tower: e.target.value, 
-                                            floor: '', 
-                                            flat_id: ''
-                                        })}
+                                        onChange={e => {
+                                            const val = e.target.value;
+                                            setFormData(prev => ({
+                                                ...prev, 
+                                                tower: val, 
+                                                floor: '', 
+                                                flat_id: ''
+                                            }));
+                                            setFloors([]);
+                                            setFlats([]);
+                                        }}
                                     >
                                         <option value="">{t('auth.select_tower', 'Select Tower...')}</option>
                                         {towers.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
                                     </select>
                                 </div>
-                                <div className="col-12 col-md-4">
-                                    <label className="form-label small fw-semibold text-dark mb-1">
+
+                                {/* 2. Floor Dropdown */}
+                                <div className="col-12 col-sm-4">
+                                    <label className="form-label small fw-semibold text-dark mb-1 d-block text-truncate">
                                         2. {t('common.floor', 'Floor')} <span className="text-danger">*</span>
                                     </label>
                                     <select 
-                                        className="form-select bg-white py-2" 
+                                        className={`form-select py-2 shadow-sm ${!formData.tower || loadingFloors ? 'bg-light text-muted' : 'bg-white text-dark'}`}
+                                        style={{
+                                            fontSize: '0.84rem',
+                                            paddingLeft: '0.65rem',
+                                            paddingRight: '1.75rem',
+                                            border: '1px solid #ced4da',
+                                            borderRadius: '0.375rem',
+                                            cursor: !formData.tower || loadingFloors ? 'not-allowed' : 'pointer'
+                                        }}
                                         required 
                                         disabled={!formData.tower || loadingFloors} 
                                         value={formData.floor} 
-                                        onChange={e => setFormData({
-                                            ...formData, 
-                                            floor: e.target.value, 
-                                            flat_id: ''
-                                        })}
+                                        onChange={e => {
+                                            const val = e.target.value;
+                                            setFormData(prev => ({
+                                                ...prev, 
+                                                floor: val, 
+                                                flat_id: ''
+                                            }));
+                                            setFlats([]);
+                                        }}
                                     >
                                         <option value="">
                                             {loadingFloors ? t('common.loading', 'Loading floors...') : t('auth.select_floor', 'Select Floor...')}
@@ -514,21 +633,38 @@ const Register = () => {
                                         ))}
                                     </select>
                                 </div>
-                                <div className="col-12 col-md-4">
-                                    <label className="form-label small fw-semibold text-dark mb-1">
+
+                                {/* 3. Flat Dropdown */}
+                                <div className="col-12 col-sm-4">
+                                    <label className="form-label small fw-semibold text-dark mb-1 d-block text-truncate">
                                         3. {t('common.flat', 'Flat')} <span className="text-danger">*</span>
                                     </label>
                                     <select 
-                                        className="form-select bg-white py-2" 
+                                        className={`form-select py-2 shadow-sm ${formData.floor === '' || loadingFlats ? 'bg-light text-muted' : 'bg-white text-dark'}`}
+                                        style={{
+                                            fontSize: '0.84rem',
+                                            paddingLeft: '0.65rem',
+                                            paddingRight: '1.75rem',
+                                            border: '1px solid #ced4da',
+                                            borderRadius: '0.375rem',
+                                            cursor: formData.floor === '' || loadingFlats ? 'not-allowed' : 'pointer'
+                                        }}
                                         required 
                                         disabled={formData.floor === '' || loadingFlats} 
                                         value={formData.flat_id} 
-                                        onChange={e => setFormData({...formData, flat_id: e.target.value})}
+                                        onChange={e => {
+                                            const val = e.target.value;
+                                            setFormData(prev => ({ ...prev, flat_id: val }));
+                                        }}
                                     >
                                         <option value="">
                                             {loadingFlats ? t('common.loading', 'Loading flats...') : t('auth.select_flat', 'Select Flat...')}
                                         </option>
-                                        {flats.map(f => <option key={f.id} value={f.id}>Flat {f.number}</option>)}
+                                        {flats.map(f => (
+                                            <option key={f.id} value={f.id}>
+                                                {String(f.number).toLowerCase().startsWith('flat') ? f.number : `Flat ${f.number}`}
+                                            </option>
+                                        ))}
                                     </select>
                                 </div>
                             </div>
