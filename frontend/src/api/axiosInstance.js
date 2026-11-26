@@ -1,7 +1,25 @@
 import axios from 'axios';
 
+/**
+ * Dynamically resolves the API base URL:
+ * - On deployed production domains (e.g. *.vercel.app, *.onrender.com), ALWAYS targets HTTPS Render backend.
+ * - On localhost / 127.0.0.1, targets local development backend (8000) or VITE_API_URL.
+ */
+export const getApiBaseUrl = () => {
+    const envUrl = import.meta.env.VITE_API_URL;
+    if (typeof window !== 'undefined') {
+        const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+        if (!isLocalhost) {
+            let url = (envUrl && envUrl.startsWith('https://')) ? envUrl : 'https://gatevault.onrender.com/api/';
+            return url.endsWith('/') ? url : `${url}/`;
+        }
+    }
+    let url = envUrl || 'http://127.0.0.1:8000/api/';
+    return url.endsWith('/') ? url : `${url}/`;
+};
+
 const axiosInstance = axios.create({
-    baseURL: import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api/',
+    baseURL: getApiBaseUrl(),
     headers: {
         'Content-Type': 'application/json',
     },

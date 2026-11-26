@@ -7,9 +7,11 @@ import ResidentGoogleOnboardingModal from '../components/auth/ResidentGoogleOnbo
 import { useTranslation } from '../i18n/i18n';
 import LanguageSelector from '../components/ui/LanguageSelector';
 
+import { getApiBaseUrl } from '../api/axiosInstance';
+
 // Raw axios instance for public unauthenticated endpoints
 const publicAxios = axios.create({
-    baseURL: import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api/',
+    baseURL: getApiBaseUrl(),
     headers: { 'Content-Type': 'application/json' }
 });
 
@@ -34,6 +36,7 @@ const Register = () => {
     const [towers, setTowers] = useState([]);
     const [floors, setFloors] = useState([]);
     const [flats, setFlats] = useState([]);
+    const [loadingTowers, setLoadingTowers] = useState(true);
     const [loadingFloors, setLoadingFloors] = useState(false);
     const [loadingFlats, setLoadingFlats] = useState(false);
     
@@ -98,10 +101,21 @@ const Register = () => {
     const [googleUser, setGoogleUser] = useState(null);
     const [googleNotice, setGoogleNotice] = useState(null);
 
-    useEffect(() => {
+    const fetchTowers = () => {
+        setLoadingTowers(true);
         publicAxios.get('towers/')
-            .then(res => setTowers(res.data))
-            .catch(err => console.error("Could not load towers:", err));
+            .then(res => {
+                const data = Array.isArray(res.data) ? res.data : [];
+                setTowers(data);
+            })
+            .catch(err => {
+                console.error("Could not load towers:", err);
+            })
+            .finally(() => setLoadingTowers(false));
+    };
+
+    useEffect(() => {
+        fetchTowers();
     }, []);
 
     // Helper to safely parse floor number from flat object
@@ -569,16 +583,17 @@ const Register = () => {
                                         1. {t('common.tower', 'Tower')} <span className="text-danger">*</span>
                                     </label>
                                     <select 
-                                        className="form-select bg-white py-2 text-dark shadow-sm"
+                                        className={`form-select py-2 shadow-sm ${loadingTowers ? 'bg-light text-muted' : 'bg-white text-dark'}`}
                                         style={{
                                             fontSize: '0.84rem',
                                             paddingLeft: '0.65rem',
                                             paddingRight: '1.75rem',
                                             border: '1px solid #ced4da',
                                             borderRadius: '0.375rem',
-                                            cursor: 'pointer'
+                                            cursor: loadingTowers ? 'not-allowed' : 'pointer'
                                         }}
                                         required 
+                                        disabled={loadingTowers}
                                         value={formData.tower} 
                                         onChange={e => {
                                             const val = e.target.value;
@@ -592,7 +607,7 @@ const Register = () => {
                                             setFlats([]);
                                         }}
                                     >
-                                        <option value="">{t('auth.select_tower', 'Select Tower...')}</option>
+                                        <option value="">{loadingTowers ? t('common.loading', 'Loading towers...') : t('auth.select_tower', 'Select Tower')}</option>
                                         {towers.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
                                     </select>
                                 </div>
@@ -626,10 +641,10 @@ const Register = () => {
                                         }}
                                     >
                                         <option value="">
-                                            {loadingFloors ? t('common.loading', 'Loading floors...') : t('auth.select_floor', 'Select Floor...')}
+                                            {loadingFloors ? t('common.loading', 'Loading floors...') : t('auth.select_floor', 'Select Floor')}
                                         </option>
                                         {floors.map(fl => (
-                                            <option key={fl.floor_number} value={fl.floor_number}>{fl.floor_name}</option>
+                                             <option key={fl.floor_number} value={fl.floor_number}>{fl.floor_name}</option>
                                         ))}
                                     </select>
                                 </div>
@@ -658,7 +673,7 @@ const Register = () => {
                                         }}
                                     >
                                         <option value="">
-                                            {loadingFlats ? t('common.loading', 'Loading flats...') : t('auth.select_flat', 'Select Flat...')}
+                                            {loadingFlats ? t('common.loading', 'Loading flats...') : t('auth.select_flat', 'Select Flat')}
                                         </option>
                                         {flats.map(f => (
                                             <option key={f.id} value={f.id}>
@@ -668,6 +683,21 @@ const Register = () => {
                                     </select>
                                 </div>
                             </div>
+                            {!loadingTowers && towers.length === 0 && (
+                                <div className="alert alert-warning py-2 px-3 mt-2 small d-flex align-items-center justify-content-between mb-0" role="alert">
+                                    <div>
+                                        <i className="bi bi-exclamation-triangle-fill me-2"></i>
+                                        No towers found. Ensure backend database is seeded on Render.
+                                    </div>
+                                    <button 
+                                        type="button" 
+                                        className="btn btn-sm btn-outline-warning py-0 px-2 ms-2"
+                                        onClick={fetchTowers}
+                                    >
+                                        <i className="bi bi-arrow-clockwise me-1"></i> Retry
+                                    </button>
+                                </div>
+                            )}
                         </div>
 
                         <div className="mb-4">
