@@ -73,6 +73,6 @@ EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
     CMD curl -f http://127.0.0.1:8000/api/towers/ || exit 1
 
-# Define entrypoint and default execution command
+# Define entrypoint and default execution command (1 worker with 4 threads for memory efficiency on Render)
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
-CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "3", "--timeout", "120", "backend.wsgi:application"]
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "4", "--timeout", "120", "backend.wsgi:application"]

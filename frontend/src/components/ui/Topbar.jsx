@@ -66,6 +66,16 @@ const Topbar = ({ onMenuClick }) => {
             </div>
 
             <div className="d-flex align-items-center gap-3">
+                {/* AI Assistant Quick Launcher */}
+                <button
+                    className="btn btn-outline-primary btn-sm rounded-pill px-3 py-1 d-flex align-items-center gap-2 shadow-sm"
+                    onClick={() => navigate('/ai-assistant')}
+                    title="Open GateVault AI Assistant"
+                >
+                    <i className="bi bi-robot"></i>
+                    <span className="d-none d-sm-inline fw-semibold">AI Assistant</span>
+                </button>
+
                 {/* Language Selector Component */}
                 <LanguageSelector size="sm" variant="light" />
 

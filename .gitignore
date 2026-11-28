@@ -55,6 +55,14 @@ db.sqlite3-wal
 *.backup
 backups/
 backend/backups/
+media/
+backend/media/
+staticfiles/
+backend/staticfiles/
+chroma_db/
+backend/chroma_db/
+chroma_db_test/
+backend/chroma_db_test/
 
 # VS Code
 .vscode/

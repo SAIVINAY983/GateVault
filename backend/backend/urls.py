@@ -11,6 +11,7 @@ urlpatterns = [
     path('', home, name='home'),
     path('admin/', admin.site.urls),
     path('api/', include('api.urls')),
+    path('api/rag/', include('rag_assistant.urls')),
 ]
 
 if settings.DEBUG:

@@ -20,6 +20,7 @@ import AdminAlerts from './pages/admin/AdminAlerts';
 import AdminFeedback from './pages/admin/AdminFeedback';
 import AdminReports from './pages/admin/AdminReports';
 import AdminAuditLogs from './pages/admin/AdminAuditLogs';
+import AdminKnowledgeBase from './pages/admin/AdminKnowledgeBase';
 import GuardDashboard from './pages/guard/GuardDashboard';
 import ParcelIntake from './pages/guard/ParcelIntake';
 import PickupVerification from './pages/guard/PickupVerification';
@@ -34,6 +35,7 @@ import Notifications from './pages/resident/Notifications';
 import SendDeliveryDetails from './pages/resident/SendDeliveryDetails';
 import PendingApprovalNotice from './pages/resident/PendingApprovalNotice';
 import Landing from './pages/landing/Landing';
+import AIAssistant from './pages/AIAssistant';
 
 function App() {
   return (
@@ -88,6 +90,9 @@ function App() {
             <Route path="/admin/audit-logs" element={
               <RoleBasedRoute allowedRoles={['ADMIN']}><AdminAuditLogs /></RoleBasedRoute>
             } />
+            <Route path="/admin/knowledge-base" element={
+              <RoleBasedRoute allowedRoles={['ADMIN']}><AdminKnowledgeBase /></RoleBasedRoute>
+            } />
 
             {/* Guard Routes */}
             <Route path="/guard" element={
@@ -127,6 +132,11 @@ function App() {
             } />
             <Route path="/resident/send-delivery" element={
               <RoleBasedRoute allowedRoles={['RESIDENT']}><SendDeliveryDetails /></RoleBasedRoute>
+            } />
+
+            {/* GateVault AI Assistant - accessible to Admin, Guard, Resident */}
+            <Route path="/ai-assistant" element={
+              <RoleBasedRoute allowedRoles={['ADMIN', 'GUARD', 'RESIDENT']}><AIAssistant /></RoleBasedRoute>
             } />
 
           </Route>

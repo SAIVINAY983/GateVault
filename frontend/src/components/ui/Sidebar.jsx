@@ -85,7 +85,9 @@ const Sidebar = ({ isMobileOpen, setIsMobileOpen }) => {
                             <NavLink to="/admin/courier-visits" icon="bi-truck-flatbed" label={t('nav.courier_visits', 'Courier Visits')} />
                             <NavLink to="/admin/reports" icon="bi-file-earmark-bar-graph" label={t('nav.reports_backups', 'Reports & Backups')} />
                             <NavLink to="/admin/audit-logs" icon="bi-shield-shaded" label={t('nav.audit_logs', 'Audit & Security')} />
+                            <NavLink to="/admin/knowledge-base" icon="bi-journal-bookmark-fill" label={t('nav.knowledge_base', 'Knowledge Base (RAG)')} />
                             <NavLink to="/admin/users" icon="bi-people-fill" label={t('nav.user_management', 'User Management')} />
+                            <NavLink to="/ai-assistant" icon="bi-robot" label={t('nav.ai_assistant', 'AI Assistant')} />
                         </>
                     )}
                     
@@ -97,6 +99,7 @@ const Sidebar = ({ isMobileOpen, setIsMobileOpen }) => {
                             <NavLink to="/guard/intake" icon="bi-box-seam-fill" label={t('nav.receive_parcel', 'Receive Parcel')} primary />
                             <NavLink to="/guard/verify" icon="bi-qr-code-scan" label={t('nav.verify_pickup', 'Verify Pickup')} />
                             <NavLink to="/guard/couriers" icon="bi-truck" label={t('nav.courier_log', 'Courier Log')} />
+                            <NavLink to="/ai-assistant" icon="bi-robot" label={t('nav.ai_assistant', 'AI Assistant')} />
                         </>
                     )}
 
@@ -107,6 +110,7 @@ const Sidebar = ({ isMobileOpen, setIsMobileOpen }) => {
                             <NavLink to="/resident/household" icon="bi-people-fill" label={t('nav.my_household', 'My Household')} />
                             <NavLink to="/resident/send-delivery" icon="bi-calendar-plus" label={t('nav.send_delivery_details', 'Send Delivery Details')} />
                             <NavLink to="/resident/history" icon="bi-clock-history" label={t('nav.delivery_history', 'Delivery History')} />
+                            <NavLink to="/ai-assistant" icon="bi-robot" label={t('nav.ai_assistant', 'AI Assistant')} />
                         </>
                     )}
                 </ul>

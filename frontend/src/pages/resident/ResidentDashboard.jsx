@@ -487,6 +487,25 @@ const ResidentDashboard = () => {
                 <h2 className="fw-bold text-dark mb-1">{t('resident.welcome_home', { name: 'Resident' })}</h2>
                 <p className="text-muted">{t('resident.portal_subtitle', 'Your parcels and gatehouse activity at a glance.')}</p>
             </div>
+
+            {/* AI Assistant Quick Banner */}
+            <div className="card border-0 shadow-sm rounded-3 p-3 mb-4 text-white" style={{ background: 'linear-gradient(135deg, #0f172a 0%, #1e3a8a 60%, #2563eb 100%)' }}>
+                <div className="d-flex flex-column flex-md-row align-items-md-center justify-content-between gap-3">
+                    <div className="d-flex align-items-center gap-3">
+                        <div className="rounded-circle d-flex align-items-center justify-content-center bg-white bg-opacity-20 text-white flex-shrink-0" style={{ width: '42px', height: '42px' }}>
+                            <i className="bi bi-robot fs-4"></i>
+                        </div>
+                        <div>
+                            <h6 className="mb-1 fw-bold text-white">Have questions about parcel pickups or community rules?</h6>
+                            <p className="mb-0 text-white-50 small">Ask the GateVault AI Assistant for instant, verified answers from community documents.</p>
+                        </div>
+                    </div>
+                    <Link to="/ai-assistant" className="btn btn-light btn-sm fw-semibold text-primary px-3 py-2 rounded-2 text-nowrap align-self-start align-self-md-center shadow-sm">
+                        <i className="bi bi-chat-dots-fill me-1"></i>
+                        Ask AI Assistant
+                    </Link>
+                </div>
+            </div>
             
             {/* METRICS ROW */}
             <div className="row g-3 mb-5">

@@ -111,6 +111,10 @@ const AdminDashboard = () => {
                     <p className="text-muted">{t('admin.dashboard_subtitle', 'Gatehouse operations overview and real-time analytics.')}</p>
                 </div>
                 <div className="d-flex gap-2">
+                    <Link to="/ai-assistant" className="btn btn-outline-primary d-flex align-items-center gap-2">
+                        <i className="bi bi-robot"></i>
+                        <span>AI Assistant</span>
+                    </Link>
                     <Link to="/admin/community" className="btn btn-outline-primary d-flex align-items-center gap-2">
                         <i className="bi bi-buildings"></i>
                         <span>{t('nav.community_overview', 'Community Overview')}</span>

@@ -179,6 +179,10 @@ const GuardDashboard = () => {
                     <p className="text-muted mb-0">Manage incoming deliveries, guard shift digital handovers, and resident parcel pickups.</p>
                 </div>
                 <div className="d-flex flex-wrap gap-2">
+                    <button onClick={() => navigate('/ai-assistant')} className="btn btn-outline-primary d-flex align-items-center gap-2 shadow-sm">
+                        <i className="bi bi-robot"></i>
+                        <span>AI Assistant</span>
+                    </button>
                     <button onClick={() => navigate('/guard/alerts')} className="btn btn-outline-danger position-relative d-flex align-items-center gap-2">
                         <i className="bi bi-shield-exclamation"></i>
                         Priority Alerts
