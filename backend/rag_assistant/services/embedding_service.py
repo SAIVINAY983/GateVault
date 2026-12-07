@@ -1,15 +1,21 @@
+import os
 import logging
 import threading
 from typing import List, Optional, Dict, Any
 from django.conf import settings
 from django.utils import timezone
-from sentence_transformers import SentenceTransformer
 
 from ..models import (
     KnowledgeDocument, 
     KnowledgeChunk, 
     ProcessingStatus, 
     EmbeddingStatus
+)
+from .onnx_engine import (
+    ONNXEmbeddingEngine,
+    ONNXAssetMissingError,
+    ONNXAssetIntegrityError,
+    ONNXEmbeddingError
 )
 
 try:
@@ -32,19 +38,57 @@ class EmbeddingService:
     EXPECTED_DIMENSION = 384
     DEFAULT_BATCH_SIZE = getattr(settings, 'RAG_EMBEDDING_BATCH_SIZE', 16)
 
-    _model: Optional[SentenceTransformer] = None
+    _model: Optional[Any] = None
     _lock = threading.Lock()
     _inference_lock = threading.Lock()
 
     @classmethod
-    def get_model(cls) -> SentenceTransformer:
+    def get_engine_type(cls) -> str:
+        """Returns the configured embedding engine: 'onnx' (production) or 'local' (worker/dev)."""
+        return getattr(settings, 'RAG_EMBEDDING_ENGINE', 'onnx').lower().strip()
+
+    @classmethod
+    def is_onnx_available(cls) -> bool:
+        """Verifies whether ONNX Runtime, standalone tokenizers, and asset files are present."""
+        try:
+            import onnxruntime  # noqa: F401
+            import tokenizers  # noqa: F401
+            m_path = ONNXEmbeddingEngine.get_default_model_path()
+            t_path = ONNXEmbeddingEngine.get_default_tokenizer_path()
+            return os.path.exists(m_path) and os.path.exists(t_path)
+        except ImportError:
+            return False
+
+    @classmethod
+    def is_local_model_available(cls) -> bool:
+        """
+        Verifies whether sentence_transformers / PyTorch is available in the current Python environment.
+        Returns False in production environments where heavy ML packages are omitted.
+        """
+        try:
+            import sentence_transformers  # noqa: F401
+            return True
+        except ImportError:
+            return False
+
+    @classmethod
+    def get_model(cls):
         """
         Thread-safe singleton accessor for the SentenceTransformer model.
-        Initializes the model lazily on CPU and keeps it resident in memory.
+        Initializes the model lazily on CPU only when requested in 'local' engine mode.
+        Raises RuntimeError if SentenceTransformer is not installed in the environment.
         """
         if cls._model is None:
             with cls._lock:
                 if cls._model is None:
+                    try:
+                        from sentence_transformers import SentenceTransformer
+                    except ImportError as exc:
+                        raise RuntimeError(
+                            f"Heavy ML package 'sentence-transformers' is not installed in this environment. "
+                            f"To generate embeddings locally, run 'python manage.py process_embeddings_worker' "
+                            f"on a machine with local worker dependencies installed."
+                        ) from exc
                     logger.info(f"Initializing SentenceTransformer '{cls.MODEL_NAME}' on CPU...")
                     cls._model = SentenceTransformer(cls.MODEL_NAME, device='cpu')
         return cls._model
@@ -53,26 +97,42 @@ class EmbeddingService:
     def embed_text(cls, text: str) -> List[float]:
         """
         Generates a 384-dimensional normalized embedding for a single text string.
+        Routes to ONNXEmbeddingEngine (production default) or SentenceTransformer (local mode).
         Validates input and ensures exact vector dimension matching.
         """
         if not text or not str(text).strip():
             raise ValueError("Cannot generate embedding for empty or whitespace-only text.")
 
-        model = cls.get_model()
-        with cls._inference_lock:
-            embedding = model.encode(str(text).strip(), normalize_embeddings=True)
+        engine_type = cls.get_engine_type()
 
-        if len(embedding) != cls.EXPECTED_DIMENSION:
-            raise ValueError(
-                f"Generated embedding dimension {len(embedding)} does not match expected {cls.EXPECTED_DIMENSION}."
-            )
+        if engine_type == 'onnx':
+            try:
+                return ONNXEmbeddingEngine.embed_text(text)
+            except (ONNXAssetMissingError, ONNXAssetIntegrityError) as exc:
+                logger.critical(f"RAG ONNX asset failure: {exc}")
+                raise RuntimeError(f"RAG embedding service unavailable: {exc}") from exc
+            except Exception as exc:
+                logger.error(f"RAG ONNX embedding error: {exc}")
+                raise
+        elif engine_type == 'local':
+            model = cls.get_model()
+            with cls._inference_lock:
+                embedding = model.encode(str(text).strip(), normalize_embeddings=True)
 
-        return embedding.tolist()
+            if len(embedding) != cls.EXPECTED_DIMENSION:
+                raise ValueError(
+                    f"Generated embedding dimension {len(embedding)} does not match expected {cls.EXPECTED_DIMENSION}."
+                )
+
+            return embedding.tolist()
+        else:
+            raise ValueError(f"Unsupported RAG_EMBEDDING_ENGINE: {engine_type}")
 
     @classmethod
     def embed_batch(cls, texts: List[str]) -> List[List[float]]:
         """
         Generates normalized embeddings for a batch of strings in a single forward pass.
+        Routes to ONNXEmbeddingEngine (production default) or SentenceTransformer (local mode).
         Rejects empty elements and returns list of float vectors.
         """
         if not texts:
@@ -85,24 +145,38 @@ class EmbeddingService:
                 raise ValueError(f"Batch item at index {i} is empty or whitespace-only.")
             cleaned.append(clean_str)
 
-        model = cls.get_model()
-        with cls._inference_lock:
-            embeddings = model.encode(
-                cleaned,
-                batch_size=cls.DEFAULT_BATCH_SIZE,
-                normalize_embeddings=True,
-                show_progress_bar=False
-            )
+        engine_type = cls.get_engine_type()
 
-        results = []
-        for emb in embeddings:
-            if len(emb) != cls.EXPECTED_DIMENSION:
-                raise ValueError(
-                    f"Generated dimension {len(emb)} != expected {cls.EXPECTED_DIMENSION}."
+        if engine_type == 'onnx':
+            try:
+                return ONNXEmbeddingEngine.embed_batch(cleaned)
+            except (ONNXAssetMissingError, ONNXAssetIntegrityError) as exc:
+                logger.critical(f"RAG ONNX asset failure: {exc}")
+                raise RuntimeError(f"RAG embedding service unavailable: {exc}") from exc
+            except Exception as exc:
+                logger.error(f"RAG ONNX batch embedding error: {exc}")
+                raise
+        elif engine_type == 'local':
+            model = cls.get_model()
+            with cls._inference_lock:
+                embeddings = model.encode(
+                    cleaned,
+                    batch_size=cls.DEFAULT_BATCH_SIZE,
+                    normalize_embeddings=True,
+                    show_progress_bar=False
                 )
-            results.append(emb.tolist())
 
-        return results
+            results = []
+            for emb in embeddings:
+                if len(emb) != cls.EXPECTED_DIMENSION:
+                    raise ValueError(
+                        f"Generated dimension {len(emb)} != expected {cls.EXPECTED_DIMENSION}."
+                    )
+                results.append(emb.tolist())
+
+            return results
+        else:
+            raise ValueError(f"Unsupported RAG_EMBEDDING_ENGINE: {engine_type}")
 
     @classmethod
     def embed_document_chunks(
@@ -147,8 +221,6 @@ class EmbeddingService:
             target_chunks = pending_chunks if pending_chunks else list(chunk_qs)
         else:
             target_chunks = list(chunk_qs)
-            # When force re-embedding, delete prior document vectors from ChromaDB first
-            VectorStoreService.delete_by_document_id(document.id)
 
         # Mark document as processing
         document.embedding_status = EmbeddingStatus.PROCESSING
@@ -160,6 +232,10 @@ class EmbeddingService:
         now = timezone.now()
 
         try:
+            if force_reembed:
+                # When force re-embedding, delete prior document vectors from the active vector store first
+                VectorStoreService.delete_by_document_id(document.id)
+
             for start_idx in range(0, len(target_chunks), effective_batch_size):
                 batch = target_chunks[start_idx:start_idx + effective_batch_size]
                 texts = [c.chunk_text for c in batch]

@@ -1,0 +1,35 @@
+# ==============================================================================
+# GateVault Backend - Production Lightweight Web Requirements (Render Free)
+# Memory-optimized: Excludes heavy local worker packages (torch, sentence-transformers)
+# Target Process Memory: ~66 MB - 110 MB RSS (Fits safely under 512 MB Render Free limit)
+# ==============================================================================
+
+# Core Django & REST Framework
+django>=5.1
+djangorestframework>=3.15.0
+djangorestframework-simplejwt>=5.3.1
+django-cors-headers>=4.4.0
+python-dotenv>=1.0.0
+
+# WSGI Server & Static Files
+gunicorn>=22.0.0
+whitenoise>=6.7.0
+
+# Document & Media Helpers for Core Parcel Management
+Pillow>=10.0.0
+reportlab>=4.0.0
+openpyxl>=3.1.0
+
+# Authentication & Cloud Database
+google-auth>=2.0.0
+pymysql>=1.1.0
+
+# Document Parsing for Ingestion
+pymupdf>=1.24.0
+python-docx>=1.1.0
+
+# Google Gemini LLM API (Lightweight HTTPS Client)
+google-genai>=1.0.0
+
+# ChromaDB Client (Lightweight client mode)
+chromadb>=0.5.0

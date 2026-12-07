@@ -402,11 +402,28 @@ CHROMADB_COLLECTION_NAME = os.environ.get(
     'CHROMADB_COLLECTION_NAME',
     'gatevault_knowledge'
 )
+VECTOR_STORE_BACKEND = os.environ.get('VECTOR_STORE_BACKEND', 'chromadb').lower().strip()
+PINECONE_API_KEY = os.environ.get('PINECONE_API_KEY', '').strip()
+PINECONE_INDEX_HOST = os.environ.get('PINECONE_INDEX_HOST', '').strip()
+PINECONE_NAMESPACE = os.environ.get('PINECONE_NAMESPACE', 'gatevault_knowledge').strip()
+PINECONE_API_VERSION = os.environ.get('PINECONE_API_VERSION', '2025-10').strip()
+PINECONE_CONNECT_TIMEOUT = float(os.environ.get('PINECONE_CONNECT_TIMEOUT', '5.0'))
+PINECONE_READ_TIMEOUT = float(os.environ.get('PINECONE_READ_TIMEOUT', '10.0'))
+PINECONE_MAX_RETRIES = int(os.environ.get('PINECONE_MAX_RETRIES', '2'))
 RAG_EMBEDDING_MODEL_NAME = os.environ.get(
     'RAG_EMBEDDING_MODEL_NAME',
     'all-MiniLM-L6-v2'
 )
 RAG_EMBEDDING_BATCH_SIZE = int(os.environ.get('RAG_EMBEDDING_BATCH_SIZE', '16'))
+RAG_EMBEDDING_ENGINE = os.environ.get('RAG_EMBEDDING_ENGINE', 'onnx').lower().strip()
+RAG_ONNX_MODEL_PATH = os.environ.get(
+    'RAG_ONNX_MODEL_PATH',
+    str(BASE_DIR / 'rag_assistant' / 'model_assets' / 'model.onnx')
+)
+RAG_ONNX_TOKENIZER_PATH = os.environ.get(
+    'RAG_ONNX_TOKENIZER_PATH',
+    str(BASE_DIR / 'rag_assistant' / 'model_assets' / 'tokenizer.json')
+)
 
 # Google Gemini LLM Configuration (Phase 4)
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', os.environ.get('GOOGLE_API_KEY', '')).strip()

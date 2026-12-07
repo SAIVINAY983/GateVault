@@ -44,7 +44,7 @@ from .serializers import (
 from .permissions import IsAdminForRag, HasKnowledgeDocumentAccess
 from .services.document_processor import DocumentProcessingService
 from .services.embedding_service import EmbeddingService
-from .services.vector_store import VectorStoreService
+from .services.vector_store import VectorStoreService, VectorStoreUnavailableError
 from .services.retrieval_service import RetrievalService
 from .services.llm_service import GeminiLLMService
 from .services.context_builder import ContextBuilder
@@ -786,6 +786,11 @@ class KnowledgeSemanticSearchAPIView(APIView):
                 min_similarity=min_similarity
             )
             return Response(results, status=status.HTTP_200_OK)
+        except VectorStoreUnavailableError:
+            return Response(
+                {'error': 'Knowledge vector store is temporarily unavailable. Please try again later.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE
+            )
         except Exception as e:
             return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -884,7 +889,7 @@ class LLMTestAPIView(APIView):
             status_code = status.HTTP_429_TOO_MANY_REQUESTS
         elif error_code == 'TIMEOUT':
             status_code = status.HTTP_504_GATEWAY_TIMEOUT
-        elif error_code in ('MISSING_API_KEY', 'AUTH_FAILED', 'SDK_NOT_INSTALLED'):
+        elif error_code in ('MISSING_API_KEY', 'AUTH_FAILED', 'SDK_NOT_INSTALLED', 'VECTOR_STORE_UNAVAILABLE'):
             status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         elif error_code in ('MODEL_NOT_FOUND', 'EMPTY_RESPONSE'):
             status_code = status.HTTP_502_BAD_GATEWAY
@@ -946,6 +951,15 @@ class RAGRetrieveAPIView(APIView):
             response_payload = ContextBuilder.to_api_response(built_context)
             return Response(response_payload, status=status.HTTP_200_OK)
 
+        except VectorStoreUnavailableError:
+            return Response(
+                {
+                    "success": False,
+                    "error": "Knowledge vector store is temporarily unavailable. Please try again later.",
+                    "error_code": "VECTOR_STORE_UNAVAILABLE"
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE
+            )
         except Exception as e:
             logger.error(f"RAG retrieval pipeline failure: {str(e)}", exc_info=True)
             return Response(
@@ -998,7 +1012,7 @@ class RAGAskAPIView(APIView):
             status_code = status.HTTP_429_TOO_MANY_REQUESTS
         elif error_code == 'TIMEOUT':
             status_code = status.HTTP_504_GATEWAY_TIMEOUT
-        elif error_code in ('MISSING_API_KEY', 'AUTH_FAILED', 'SDK_NOT_INSTALLED'):
+        elif error_code in ('MISSING_API_KEY', 'AUTH_FAILED', 'SDK_NOT_INSTALLED', 'VECTOR_STORE_UNAVAILABLE'):
             status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         elif error_code in ('EMPTY_RESPONSE', 'MODEL_NOT_FOUND'):
             status_code = status.HTTP_502_BAD_GATEWAY
@@ -1239,7 +1253,7 @@ class ChatMessageListCreateAPIView(APIView):
             status_code = status.HTTP_429_TOO_MANY_REQUESTS
         elif error_code == 'TIMEOUT':
             status_code = status.HTTP_504_GATEWAY_TIMEOUT
-        elif error_code in ('MISSING_API_KEY', 'AUTH_FAILED', 'SDK_NOT_INSTALLED'):
+        elif error_code in ('MISSING_API_KEY', 'AUTH_FAILED', 'SDK_NOT_INSTALLED', 'VECTOR_STORE_UNAVAILABLE'):
             status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         elif error_code in ('EMPTY_RESPONSE', 'MODEL_NOT_FOUND'):
             status_code = status.HTTP_502_BAD_GATEWAY

@@ -7,14 +7,27 @@ from django.conf import settings
 import chromadb
 from chromadb.config import Settings as ChromaSettings
 
+from .pinecone_adapter import (
+    PineconeVectorStoreAdapter,
+    PineconeError,
+    PineconeConfigurationError,
+    PineconeValidationError,
+    PineconeRequestError,
+    PineconeUnavailableError,
+    VectorStoreUnavailableError,
+    validate_synthetic_test_namespace,
+)
+
 logger = logging.getLogger('rag_assistant.vector_store')
 
 
 class VectorStoreService:
     """
-    Persistent ChromaDB vector database manager for GateVault RAG knowledge base.
-    Manages collection 'gatevault_knowledge' with explicit cosine similarity,
-    deterministic vector IDs, safe upserts, deletions, and SQL database reconciliation.
+    Modular vector database service for GateVault RAG knowledge base.
+    Supports:
+      - 'chromadb' (default local/test backend, collection 'gatevault_knowledge', cosine space)
+      - 'pinecone' (hosted Pinecone Serverless Vectors REST backend, 384-dim cosine)
+    Never silently falls back from Pinecone to ChromaDB on failure.
     """
 
     COLLECTION_NAME = getattr(settings, 'CHROMADB_COLLECTION_NAME', 'gatevault_knowledge')
@@ -23,8 +36,37 @@ class VectorStoreService:
     _collection = None
     _custom_client: Optional[chromadb.ClientAPI] = None
     _custom_persist_dir: Optional[str] = None
+    _pinecone_adapter: Optional[PineconeVectorStoreAdapter] = None
+    _custom_pinecone_adapter: Optional[PineconeVectorStoreAdapter] = None
     _lock = threading.RLock()
     _reconciliation_lock = threading.Lock()
+
+    @classmethod
+    def get_backend(cls) -> str:
+        """Returns configured vector store backend ('chromadb' default, or 'pinecone')."""
+        backend = getattr(settings, 'VECTOR_STORE_BACKEND', 'chromadb')
+        normalized = (backend or 'chromadb').lower().strip()
+        if normalized not in ('chromadb', 'pinecone'):
+            raise ValueError(f"Unsupported VECTOR_STORE_BACKEND: '{normalized}'. Allowed: 'chromadb', 'pinecone'.")
+        return normalized
+
+    @classmethod
+    def set_custom_pinecone_adapter(cls, adapter: Optional[PineconeVectorStoreAdapter]):
+        """Injects a custom/mocked Pinecone adapter for testing."""
+        with cls._lock:
+            cls._custom_pinecone_adapter = adapter
+            cls._pinecone_adapter = adapter
+
+    @classmethod
+    def get_pinecone_adapter(cls) -> PineconeVectorStoreAdapter:
+        """Lazily initializes and returns the configured Pinecone REST adapter."""
+        if cls._custom_pinecone_adapter is not None:
+            return cls._custom_pinecone_adapter
+        if cls._pinecone_adapter is None:
+            with cls._lock:
+                if cls._pinecone_adapter is None:
+                    cls._pinecone_adapter = PineconeVectorStoreAdapter()
+        return cls._pinecone_adapter
 
     @classmethod
     def get_persist_dir(cls) -> str:
@@ -70,9 +112,7 @@ class VectorStoreService:
                     is_test_mode = getattr(settings, 'IS_TESTING', False) or 'test' in sys.argv or os.environ.get('TESTING') == 'True'
                     if is_test_mode and cls._custom_persist_dir is None:
                         logger.info("Connecting to in-memory Ephemeral ChromaDB client for testing...")
-                        cls._client = chromadb.EphemeralClient(
-                            settings=ChromaSettings(anonymized_telemetry=False)
-                        )
+                        cls._client = chromadb.EphemeralClient()
                     else:
                         persist_path = cls.get_persist_dir()
                         try:
@@ -123,12 +163,14 @@ class VectorStoreService:
     @classmethod
     def reset_client(cls):
         """
-        Resets cached client and collection instances.
+        Resets cached client, collection, and Pinecone adapter instances.
         Enables test isolation and simulation of application restarts.
         """
         with cls._lock:
             cls._client = None
             cls._collection = None
+            cls._pinecone_adapter = None
+            cls._custom_pinecone_adapter = None
 
     @classmethod
     def upsert_chunks(
@@ -136,14 +178,30 @@ class VectorStoreService:
         ids: List[str],
         embeddings: List[List[float]],
         documents: List[str],
-        metadatas: List[Dict[str, Any]]
+        metadatas: List[Dict[str, Any]],
+        namespace: Optional[str] = None,
+        synthetic_test: bool = False,
     ) -> int:
         """
-        Upserts document chunk embeddings, text, and metadata into ChromaDB.
-        Replaces existing vectors with identical IDs without throwing duplicate errors.
+        Upserts document chunk embeddings and metadata into the configured vector store.
+        For Pinecone, unrestricted chunk text ('documents') is NOT placed in vector metadata;
+        SQL KnowledgeChunk remains canonical.
         """
+        if synthetic_test:
+            validate_synthetic_test_namespace(namespace)
+
         if not ids:
             return 0
+
+        if cls.get_backend() == 'pinecone':
+            adapter = cls.get_pinecone_adapter()
+            return adapter.upsert_chunks(
+                ids=ids,
+                embeddings=embeddings,
+                metadatas=metadatas,
+                namespace=namespace,
+                synthetic_test=synthetic_test,
+            )
 
         with cls._lock:
             coll = cls.get_collection()
@@ -156,11 +214,27 @@ class VectorStoreService:
         return len(ids)
 
     @classmethod
-    def delete_by_document_id(cls, document_id: int) -> int:
+    def delete_by_document_id(
+        cls,
+        document_id: int,
+        namespace: Optional[str] = None,
+        synthetic_test: bool = False,
+    ) -> int:
         """
         Deletes all vector embeddings associated with a specific KnowledgeDocument ID.
         Ensures obsolete vectors are purged when documents are re-processed or removed.
         """
+        if synthetic_test:
+            validate_synthetic_test_namespace(namespace)
+
+        if cls.get_backend() == 'pinecone':
+            adapter = cls.get_pinecone_adapter()
+            return adapter.delete_by_document_id(
+                document_id=document_id,
+                namespace=namespace,
+                synthetic_test=synthetic_test,
+            )
+
         try:
             with cls._lock:
                 coll = cls.get_collection()
@@ -177,12 +251,29 @@ class VectorStoreService:
             return 0
 
     @classmethod
-    def delete_vectors(cls, vector_ids: List[str]) -> int:
+    def delete_vectors(
+        cls,
+        vector_ids: List[str],
+        namespace: Optional[str] = None,
+        synthetic_test: bool = False,
+    ) -> int:
         """
         Deletes specific vectors by their unique vector IDs.
         """
+        if synthetic_test:
+            validate_synthetic_test_namespace(namespace)
+
         if not vector_ids:
             return 0
+
+        if cls.get_backend() == 'pinecone':
+            adapter = cls.get_pinecone_adapter()
+            return adapter.delete_vectors(
+                vector_ids=vector_ids,
+                namespace=namespace,
+                synthetic_test=synthetic_test,
+            )
+
         try:
             with cls._lock:
                 coll = cls.get_collection()
@@ -193,16 +284,90 @@ class VectorStoreService:
             return 0
 
     @classmethod
+    def fetch_vectors(
+        cls,
+        vector_ids: List[str],
+        namespace: Optional[str] = None,
+        synthetic_test: bool = False,
+    ) -> Dict[str, Any]:
+        """Fetches stored vector records by ID from the active vector backend."""
+        if synthetic_test:
+            validate_synthetic_test_namespace(namespace)
+
+        if not vector_ids:
+            return {}
+        if cls.get_backend() == 'pinecone':
+            return cls.get_pinecone_adapter().fetch_vectors(
+                vector_ids=vector_ids,
+                namespace=namespace,
+                synthetic_test=synthetic_test,
+            )
+
+        coll = cls.get_collection()
+        res = coll.get(ids=vector_ids, include=['metadatas', 'documents'])
+        fetched: Dict[str, Any] = {}
+        ids = res.get('ids', []) if res else []
+        metas = res.get('metadatas', []) if res else []
+        docs = res.get('documents', []) if res else []
+        for idx, vid in enumerate(ids):
+            fetched[vid] = {
+                'id': vid,
+                'metadata': metas[idx] if idx < len(metas) else {},
+                'document': docs[idx] if idx < len(docs) else '',
+            }
+        return fetched
+
+    @classmethod
+    def list_vector_ids(
+        cls,
+        prefix: Optional[str] = None,
+        namespace: Optional[str] = None,
+        synthetic_test: bool = False,
+    ) -> List[str]:
+        """Lists stored vector IDs for reconciliation and audit checks."""
+        if synthetic_test:
+            validate_synthetic_test_namespace(namespace)
+
+        if cls.get_backend() == 'pinecone':
+            return cls.get_pinecone_adapter().list_vector_ids(
+                prefix=prefix,
+                namespace=namespace,
+                synthetic_test=synthetic_test,
+            )
+
+        coll = cls.get_collection()
+        all_ids = list(coll.get().get('ids', []))
+        if prefix:
+            return [vid for vid in all_ids if vid.startswith(prefix)]
+        return all_ids
+
+    @classmethod
     def query_similarity(
         cls,
         query_embedding: List[float],
         n_results: int = 5,
-        where: Optional[Dict[str, Any]] = None
+        where: Optional[Dict[str, Any]] = None,
+        namespace: Optional[str] = None,
+        synthetic_test: bool = False,
     ) -> List[Dict[str, Any]]:
         """
-        Executes semantic similarity search against the ChromaDB collection.
-        Converts raw cosine distances to bounded similarity scores (0.0 - 1.0).
+        Executes semantic similarity search against the active vector store backend.
+        - ChromaDB: converts raw cosine distance (1 - cos) to bounded similarity (0.0 - 1.0).
+        - Pinecone: preserves raw unclipped cosine similarity score in [-1.0, 1.0].
         """
+        if synthetic_test:
+            validate_synthetic_test_namespace(namespace)
+
+        if cls.get_backend() == 'pinecone':
+            adapter = cls.get_pinecone_adapter()
+            return adapter.query_similarity(
+                query_embedding=query_embedding,
+                n_results=n_results,
+                where=where,
+                namespace=namespace,
+                synthetic_test=synthetic_test,
+            )
+
         coll = cls.get_collection()
         total_in_collection = coll.count()
         if total_in_collection == 0:
@@ -258,10 +423,42 @@ class VectorStoreService:
         return structured_results
 
     @classmethod
-    def get_collection_stats(cls) -> Dict[str, Any]:
+    def get_collection_stats(
+        cls,
+        namespace: Optional[str] = None,
+        synthetic_test: bool = False,
+    ) -> Dict[str, Any]:
         """
-        Returns real-time health and count statistics for the vector database.
+        Returns real-time health and count statistics for the active vector database.
         """
+        if synthetic_test:
+            validate_synthetic_test_namespace(namespace)
+
+        if cls.get_backend() == 'pinecone':
+            try:
+                return cls.get_pinecone_adapter().describe_index_stats(
+                    namespace=namespace,
+                    synthetic_test=synthetic_test,
+                )
+            except PineconeConfigurationError:
+                if synthetic_test:
+                    raise
+                return {
+                    'status': "ERROR: Invalid Pinecone configuration.",
+                    'backend': 'pinecone',
+                    'collection_name': namespace if namespace is not None else getattr(settings, 'PINECONE_NAMESPACE', cls.COLLECTION_NAME),
+                    'distance_metric': 'cosine',
+                    'total_vectors': 0,
+                }
+            except Exception as e:
+                return {
+                    'status': f"ERROR: {str(e)}",
+                    'backend': 'pinecone',
+                    'collection_name': namespace if namespace is not None else getattr(settings, 'PINECONE_NAMESPACE', cls.COLLECTION_NAME),
+                    'distance_metric': 'cosine',
+                    'total_vectors': 0,
+                }
+
         try:
             coll = cls.get_collection()
             count = coll.count()
@@ -272,6 +469,7 @@ class VectorStoreService:
 
         return {
             'status': status_str,
+            'backend': 'chromadb',
             'collection_name': cls.COLLECTION_NAME,
             'persist_directory': cls.get_persist_dir(),
             'distance_metric': 'cosine',
@@ -281,16 +479,13 @@ class VectorStoreService:
     @classmethod
     def reconcile_with_db(cls) -> Dict[str, Any]:
         """
-        Reconciles the relational database (SQL) against ChromaDB vector store:
-        1. Identifies missing vectors: Chunks marked COMPLETED in SQL that have no vector in ChromaDB.
-        2. Identifies orphan vectors: Vectors in ChromaDB that have no active chunk in SQL.
-        3. Identifies outdated embedding models or dimensions.
+        Reconciles the relational database (SQL) against the active vector store:
+        1. Identifies missing vectors: Chunks marked COMPLETED in SQL that have no vector in store.
+        2. Identifies orphan vectors: Vectors in store that have no active chunk in SQL.
         """
         from ..models import KnowledgeChunk, KnowledgeDocument, EmbeddingStatus, DocumentStatus
 
-        coll = cls.get_collection()
-        all_vector_data = coll.get(include=['metadatas'])
-        chroma_vector_ids = set(all_vector_data.get('ids', []))
+        stored_vector_ids = set(cls.list_vector_ids())
 
         # 1. SQL Chunks that should have vectors
         sql_completed_chunks = KnowledgeChunk.objects.filter(
@@ -306,12 +501,14 @@ class VectorStoreService:
             chunk_by_vector_id[vid] = c
 
         # 2. Find discrepancies
-        missing_in_vector_store = list(sql_expected_vector_ids - chroma_vector_ids)
-        orphan_in_vector_store = list(chroma_vector_ids - sql_expected_vector_ids)
+        missing_in_vector_store = list(sql_expected_vector_ids - stored_vector_ids)
+        orphan_in_vector_store = list(stored_vector_ids - sql_expected_vector_ids)
 
         return {
+            'backend': cls.get_backend(),
             'sql_completed_chunks_count': len(sql_expected_vector_ids),
-            'chroma_total_vectors_count': len(chroma_vector_ids),
+            'chroma_total_vectors_count': len(stored_vector_ids),
+            'vector_store_total_count': len(stored_vector_ids),
             'in_sync': len(missing_in_vector_store) == 0 and len(orphan_in_vector_store) == 0,
             'missing_in_vector_store_count': len(missing_in_vector_store),
             'missing_in_vector_store_ids': missing_in_vector_store[:50],
@@ -371,15 +568,13 @@ class VectorStoreService:
             # Purge orphans
             if purge_orphans and reconciliation['orphan_in_vector_store_count'] > 0:
                 try:
-                    with cls._lock:
-                        coll = cls.get_collection()
-                        all_orphans = list(set(coll.get()['ids']) - set(
-                            KnowledgeChunk.objects.filter(embedding_status=EmbeddingStatus.COMPLETED).values_list('vector_id', flat=True)
-                        ))
-                        if all_orphans:
-                            coll.delete(ids=all_orphans)
-                            purged_count = len(all_orphans)
-                            logger.info(f"Purged {purged_count} orphan vectors from ChromaDB.")
+                    all_orphans = list(set(cls.list_vector_ids()) - set(
+                        KnowledgeChunk.objects.filter(embedding_status=EmbeddingStatus.COMPLETED).values_list('vector_id', flat=True)
+                    ))
+                    if all_orphans:
+                        cls.delete_vectors(all_orphans)
+                        purged_count = len(all_orphans)
+                        logger.info(f"Purged {purged_count} orphan vectors from vector store.")
                 except Exception as e:
                     err_msg = f"Failed purging orphan vectors: {str(e)}"
                     logger.error(err_msg)

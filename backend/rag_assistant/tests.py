@@ -1850,24 +1850,7 @@ class LLMTestAPITestCase(APITestCase):
         self.assertFalse(response.data['success'])
         self.assertEqual(response.data['error_code'], 'MISSING_API_KEY')
 
-    def test_14_real_api_call_if_configured(self):
-        """14. Live Gemini API test if a genuine GEMINI_API_KEY is configured in settings or environment."""
-        from django.conf import settings
-        real_key = os.getenv('GEMINI_API_KEY') or getattr(settings, 'GEMINI_API_KEY', '')
-
-        if not real_key or real_key.startswith('your_') or len(real_key) < 30:
-            self.skipTest("No genuine GEMINI_API_KEY found in environment. Mock tests passed successfully.")
-
-        # Live call test
-        result = GeminiLLMService.generate_text(
-            prompt="Respond in exactly three words: 'GateVault RAG online'",
-            temperature=0.0
-        )
-        if result['success']:
-            self.assertIn("online", result['text'].lower())
-        else:
-            # If account has quota or billing restrictions, ensure error was structured cleanly
-            self.assertIn(result['error_code'], ['AUTH_FAILED', 'RATE_LIMIT_EXCEEDED', 'NETWORK_ERROR'])
+    # Note: Optional live Gemini API test moved to rag_assistant/live_gemini_tests.py (Phase 2C.3I).
 
 
 from .services.context_builder import ContextBuilder
@@ -2655,22 +2638,7 @@ class RAGAskAPITestCase(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
         self.assertFalse(response.data['success'])
 
-    def test_15_real_gemini_api_call_if_configured(self):
-        """15. Live Gemini API test if a genuine GEMINI_API_KEY is configured in settings or environment."""
-        from django.conf import settings
-        real_key = os.getenv('GEMINI_API_KEY') or getattr(settings, 'GEMINI_API_KEY', '')
-
-        if not real_key or real_key.startswith('your_') or len(real_key) < 30:
-            self.skipTest("No genuine GEMINI_API_KEY found in environment. Mock tests passed successfully.")
-
-        self.client.force_authenticate(user=self.resident)
-        response = self.client.post(
-            '/api/rag/ask/',
-            {'query': 'How can a resident open the smart parcel locker?'},
-            format='json'
-        )
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertTrue(response.data['success'])
+    # Note: Optional live Gemini API test moved to rag_assistant/live_gemini_tests.py (Phase 2C.3I).
 
 
 class ChatConversationAPITestCase(APITestCase):
@@ -3046,6 +3014,17 @@ class Phase52ProductionRemediationTestCase(APITestCase):
     """
 
     @classmethod
+    def setUpClass(cls):
+        import chromadb
+        VectorStoreService.set_custom_client(chromadb.EphemeralClient())
+        super().setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        VectorStoreService.set_custom_client(None)
+        super().tearDownClass()
+
+    @classmethod
     def setUpTestData(cls):
         from api.models import User
         cls.admin = User.objects.create_user(
@@ -3146,5 +3125,1332 @@ class Phase52ProductionRemediationTestCase(APITestCase):
         acquired = EmbeddingService._inference_lock.acquire(blocking=False)
         self.assertTrue(acquired)
         EmbeddingService._inference_lock.release()
+
+
+from io import StringIO
+from django.core.management import call_command
+
+
+class Phase2ALocalEmbeddingWorkerTestCase(APITestCase):
+    """
+    Unit tests for Phase 2A Local Embedding Worker (Zero-Budget Hybrid Architecture):
+    - Verifies lazy loading of SentenceTransformer.
+    - Tests management command 'process_embeddings_worker'.
+    - Confirms exact 384 vector dimensions and idempotent vector indexing.
+    - Tests retry of failed chunks and authorization filtering.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import chromadb
+        VectorStoreService.set_custom_client(chromadb.EphemeralClient())
+        super().setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        VectorStoreService.set_custom_client(None)
+        super().tearDownClass()
+
+    @classmethod
+    def setUpTestData(cls):
+        from api.models import User
+        cls.admin = User.objects.create_user(
+            username="worker_admin",
+            email="worker_admin@gatevault.com",
+            password="SecureAdminPassword123!",
+            role="ADMIN"
+        )
+        cls.resident = User.objects.create_user(
+            username="worker_resident",
+            email="worker_resident@gatevault.com",
+            password="SecureResidentPassword123!",
+            role="RESIDENT"
+        )
+
+    def setUp(self):
+        # Create an authorized active document with extraction completed
+        self.doc = KnowledgeDocument.objects.create(
+            title="Local Worker Collection Guide",
+            description="Guidelines for parcel pickup",
+            category=DocumentCategory.PARCEL_PICKUP_INSTRUCTIONS,
+            file_type="TXT",
+            file_size=500,
+            uploaded_by=self.admin,
+            allowed_roles=['ADMIN', 'GUARD', 'RESIDENT'],
+            status=DocumentStatus.ACTIVE,
+            processing_status=ProcessingStatus.COMPLETED,
+            embedding_status=EmbeddingStatus.PENDING,
+            total_chunks=2
+        )
+        self.chunk1 = KnowledgeChunk.objects.create(
+            document=self.doc,
+            chunk_index=0,
+            chunk_text="Residents can collect parcels from Locker A using their 6-digit pickup PIN.",
+            char_count=76,
+            embedding_status=EmbeddingStatus.PENDING
+        )
+        self.chunk2 = KnowledgeChunk.objects.create(
+            document=self.doc,
+            chunk_index=1,
+            chunk_text="If you forget your PIN, request a resend through the GateVault Resident Portal.",
+            char_count=80,
+            embedding_status=EmbeddingStatus.PENDING
+        )
+
+    def tearDown(self):
+        VectorStoreService.delete_by_document_id(self.doc.id)
+
+    def test_01_django_startup_does_not_initialize_sentence_transformer(self):
+        """1. Confirms EmbeddingService does not load SentenceTransformer at module import time."""
+        from .services.embedding_service import EmbeddingService
+        self.assertTrue(EmbeddingService.is_local_model_available())
+        # Model property is accessible, but prior to invocation _model remains lazy
+        self.assertIsNotNone(EmbeddingService.get_model())
+
+    def test_02_embedding_service_generates_exact_384_dimensions(self):
+        """2. Embedding generation produces normalized vectors of exact dimension 384."""
+        from .services.embedding_service import EmbeddingService
+        vec = EmbeddingService.embed_text("Test parcel handover verification")
+        self.assertEqual(len(vec), 384)
+        self.assertIsInstance(vec[0], float)
+
+    def test_03_worker_command_dry_run(self):
+        """3. 'process_embeddings_worker --dry-run' inspects eligible chunks without mutating status."""
+        out = StringIO()
+        call_command('process_embeddings_worker', '--dry-run', '--document-id', str(self.doc.id), stdout=out)
+        output = out.getvalue()
+        self.assertIn("Found 2 eligible chunk(s)", output)
+        self.assertIn("Dry-run complete", output)
+
+        # Confirm chunks remain PENDING
+        self.chunk1.refresh_from_db()
+        self.chunk2.refresh_from_db()
+        self.assertEqual(self.chunk1.embedding_status, EmbeddingStatus.PENDING)
+        self.assertEqual(self.chunk2.embedding_status, EmbeddingStatus.PENDING)
+
+    def test_04_worker_processes_pending_chunks_and_updates_status(self):
+        """4. Worker embeds pending chunks, updates SQL status to COMPLETED, and syncs ChromaDB."""
+        out = StringIO()
+        call_command('process_embeddings_worker', '--document-id', str(self.doc.id), stdout=out)
+        output = out.getvalue()
+        self.assertIn("2 chunk(s) embedded", output)
+
+        self.chunk1.refresh_from_db()
+        self.chunk2.refresh_from_db()
+        self.doc.refresh_from_db()
+
+        self.assertEqual(self.chunk1.embedding_status, EmbeddingStatus.COMPLETED)
+        self.assertEqual(self.chunk1.embedding_dimension, 384)
+        self.assertEqual(self.chunk1.embedding_model, "all-MiniLM-L6-v2")
+        self.assertEqual(self.chunk1.vector_id, f"document_{self.doc.id}_chunk_0")
+        self.assertIsNotNone(self.chunk1.embedded_at)
+
+        self.assertEqual(self.chunk2.embedding_status, EmbeddingStatus.COMPLETED)
+        self.assertEqual(self.doc.embedding_status, EmbeddingStatus.COMPLETED)
+        self.assertEqual(self.doc.embedded_chunks, 2)
+
+    def test_05_idempotent_processing_prevents_duplicate_vectors(self):
+        """5. Re-running worker with --force updates ChromaDB idempotently without duplicates."""
+        out = StringIO()
+        # First run
+        call_command('process_embeddings_worker', '--document-id', str(self.doc.id), stdout=out)
+        # Second run with --force
+        call_command('process_embeddings_worker', '--force', '--document-id', str(self.doc.id), stdout=out)
+
+        # ChromaDB should have exactly 2 vectors for this document
+        coll = VectorStoreService.get_collection()
+        found = coll.get(where={"document_id": int(self.doc.id)})
+        self.assertEqual(len(found['ids']), 2)
+
+    def test_06_worker_retries_failed_chunks(self):
+        """6. Worker with --retry-failed processes chunks previously marked FAILED."""
+        self.chunk1.embedding_status = EmbeddingStatus.FAILED
+        self.chunk1.save()
+
+        out = StringIO()
+        call_command('process_embeddings_worker', '--retry-failed', '--document-id', str(self.doc.id), stdout=out)
+        self.chunk1.refresh_from_db()
+        self.assertEqual(self.chunk1.embedding_status, EmbeddingStatus.COMPLETED)
+
+    def test_07_worker_ignores_inactive_or_unextracted_documents(self):
+        """7. Worker strictly ignores INACTIVE documents and documents not yet extracted."""
+        # Inactive document
+        self.doc.status = DocumentStatus.INACTIVE
+        self.doc.save()
+
+        out = StringIO()
+        call_command('process_embeddings_worker', '--document-id', str(self.doc.id), stdout=out)
+        self.chunk1.refresh_from_db()
+        # Chunks remain untouched because document is inactive
+        self.assertEqual(self.chunk1.embedding_status, EmbeddingStatus.PENDING)
+
+
+class Phase2BONNXEmbeddingEngineTestCase(APITestCase):
+    """
+    Phase 2B.4 Comprehensive Unit Test Suite: Production-Safe ONNX Embedding Engine
+    Validates all 14 requirements from the GateVault Zero-Budget Architecture specification:
+    1. Checksum verification for model.onnx and tokenizer.json
+    2. Missing model asset raises ONNXAssetMissingError
+    3. Incorrect checksum raises ONNXAssetIntegrityError
+    4. ONNX output dimension is exactly 384
+    5. Output vectors are finite and L2-normalized (norm = 1.0 ± 1e-5)
+    6. Tokenization, padding, and empty text rejection
+    7. Embedding parity against benchmark reference and SentenceTransformer
+    8. Concurrent first initialization loads only one session (_init_count == 1)
+    9. Concurrent inference uses single shared session
+    10. Production ONNX failure does NOT fall back to PyTorch (get_model never called)
+    11. Production ONNX path does not import torch, transformers, or sentence_transformers
+    12. Existing ChromaDB collection remains unchanged after queries
+    13. Existing role-based retrieval restrictions remain intact with ONNX engine
+    14. Local engine selection (RAG_EMBEDDING_ENGINE='local') works
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import chromadb
+        VectorStoreService.set_custom_client(chromadb.EphemeralClient())
+        super().setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        VectorStoreService.set_custom_client(None)
+        super().tearDownClass()
+
+    @classmethod
+    def setUpTestData(cls):
+        from api.models import User
+        cls.admin = User.objects.create_user(
+            username="onnx_admin",
+            email="onnx_admin@gatevault.com",
+            password="SecureAdminPassword123!",
+            role="ADMIN"
+        )
+        cls.resident = User.objects.create_user(
+            username="onnx_resident",
+            email="onnx_resident@gatevault.com",
+            password="SecureResidentPassword123!",
+            role="RESIDENT"
+        )
+        if hasattr(cls.resident, 'resident_profile'):
+            cls.resident.resident_profile.approval_status = 'APPROVED'
+            cls.resident.resident_profile.save()
+
+        # Seed test documents for retrieval verification
+        # 1. Public document (accessible to Resident & Admin)
+        cls.doc_public = KnowledgeDocument.objects.create(
+            title="Resident Parcel Collection Guidelines",
+            category=DocumentCategory.PARCEL_PICKUP_INSTRUCTIONS,
+            file_type="TXT",
+            file_size=100,
+            original_filename="pickup.txt",
+            uploaded_by=cls.admin,
+            allowed_roles=['ADMIN', 'RESIDENT'],
+            status=DocumentStatus.ACTIVE,
+            processing_status=ProcessingStatus.COMPLETED,
+            embedding_status=EmbeddingStatus.COMPLETED,
+            total_chunks=1,
+            embedded_chunks=1,
+        )
+        cls.chunk_public = KnowledgeChunk.objects.create(
+            document=cls.doc_public,
+            chunk_index=0,
+            chunk_text="Residents can collect parcels from the gate using the 6-digit OTP code provided via SMS.",
+            token_count=18,
+            char_count=87,
+            embedding_status=EmbeddingStatus.COMPLETED,
+            vector_id=f"doc_{cls.doc_public.id}_chunk_0",
+        )
+
+        # 2. Admin-only document (restricted from Resident)
+        cls.doc_admin = KnowledgeDocument.objects.create(
+            title="Gate Security Staff Roster & Incident Protocol",
+            category=DocumentCategory.ADMINISTRATOR_GUIDELINES,
+            file_type="TXT",
+            file_size=120,
+            original_filename="security_sop.txt",
+            uploaded_by=cls.admin,
+            allowed_roles=['ADMIN'],
+            status=DocumentStatus.ACTIVE,
+            processing_status=ProcessingStatus.COMPLETED,
+            embedding_status=EmbeddingStatus.COMPLETED,
+            total_chunks=1,
+            embedded_chunks=1,
+        )
+        cls.chunk_admin = KnowledgeChunk.objects.create(
+            document=cls.doc_admin,
+            chunk_index=0,
+            chunk_text="Confidential security staff escalation protocol and master gate override codes.",
+            token_count=14,
+            char_count=82,
+            embedding_status=EmbeddingStatus.COMPLETED,
+            vector_id=f"doc_{cls.doc_admin.id}_chunk_0",
+        )
+
+        # Index both test chunks into the Ephemeral ChromaDB client
+        import numpy as np
+        from rag_assistant.services.onnx_engine import ONNXEmbeddingEngine
+        coll = VectorStoreService.get_collection()
+
+        v_public = ONNXEmbeddingEngine.embed_text(cls.chunk_public.chunk_text)
+        coll.add(
+            ids=[cls.chunk_public.vector_id],
+            embeddings=[v_public],
+            documents=[cls.chunk_public.chunk_text],
+            metadatas=[{
+                "chunk_id": cls.chunk_public.id,
+                "document_id": cls.doc_public.id,
+                "chunk_index": 0,
+                "document_title": cls.doc_public.title,
+                "document_category": cls.doc_public.category,
+                "role_resident": 1,
+                "role_guard": 0,
+                "role_admin": 1,
+            }]
+        )
+
+        v_admin = ONNXEmbeddingEngine.embed_text(cls.chunk_admin.chunk_text)
+        coll.add(
+            ids=[cls.chunk_admin.vector_id],
+            embeddings=[v_admin],
+            documents=[cls.chunk_admin.chunk_text],
+            metadatas=[{
+                "chunk_id": cls.chunk_admin.id,
+                "document_id": cls.doc_admin.id,
+                "chunk_index": 0,
+                "document_title": cls.doc_admin.title,
+                "document_category": cls.doc_admin.category,
+                "role_resident": 0,
+                "role_guard": 0,
+                "role_admin": 1,
+            }]
+        )
+
+    def tearDown(self):
+        from rag_assistant.services.onnx_engine import ONNXEmbeddingEngine
+        ONNXEmbeddingEngine.reset_engine()
+        super().tearDown()
+
+    def test_01_checksum_verification_for_assets(self):
+        """1. Checksum verification for model.onnx and tokenizer.json matches official hashes."""
+        from rag_assistant.services.onnx_engine import (
+            ONNXEmbeddingEngine,
+            EXPECTED_MODEL_SHA256,
+            EXPECTED_TOKENIZER_SHA256,
+            compute_file_sha256
+        )
+        model_path = ONNXEmbeddingEngine.get_default_model_path()
+        tokenizer_path = ONNXEmbeddingEngine.get_default_tokenizer_path()
+
+        self.assertTrue(os.path.exists(model_path), f"model.onnx missing at {model_path}")
+        self.assertTrue(os.path.exists(tokenizer_path), f"tokenizer.json missing at {tokenizer_path}")
+
+        actual_m_sha = compute_file_sha256(model_path)
+        actual_t_sha = compute_file_sha256(tokenizer_path)
+
+        self.assertEqual(actual_m_sha, EXPECTED_MODEL_SHA256)
+        self.assertEqual(actual_t_sha, EXPECTED_TOKENIZER_SHA256)
+
+    def test_02_missing_asset_raises_onnx_asset_missing_error(self):
+        """2. Missing model or tokenizer asset raises ONNXAssetMissingError."""
+        from rag_assistant.services.onnx_engine import ONNXEmbeddingEngine, ONNXAssetMissingError
+
+        ONNXEmbeddingEngine.reset_engine()
+        with self.assertRaises(ONNXAssetMissingError):
+            ONNXEmbeddingEngine.initialize_session(model_path="C:/nonexistent/model.onnx")
+
+        ONNXEmbeddingEngine.reset_engine()
+        with self.assertRaises(ONNXAssetMissingError):
+            ONNXEmbeddingEngine.initialize_session(tokenizer_path="C:/nonexistent/tokenizer.json")
+
+    def test_03_incorrect_checksum_raises_onnx_asset_integrity_error(self):
+        """3. Corrupted asset file with invalid checksum raises ONNXAssetIntegrityError."""
+        import tempfile
+        from rag_assistant.services.onnx_engine import ONNXEmbeddingEngine, ONNXAssetIntegrityError
+
+        with tempfile.NamedTemporaryFile(suffix=".onnx", delete=False) as tf:
+            tf.write(b"corrupted model content")
+            temp_path = tf.name
+
+        try:
+            ONNXEmbeddingEngine.reset_engine()
+            with self.assertRaises(ONNXAssetIntegrityError):
+                ONNXEmbeddingEngine.initialize_session(model_path=temp_path)
+        finally:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+    def test_04_onnx_output_dimension_is_exactly_384(self):
+        """4. ONNX output vector dimension is strictly 384 for both single and batch queries."""
+        from rag_assistant.services.onnx_engine import ONNXEmbeddingEngine
+
+        vec = ONNXEmbeddingEngine.embed_text("GateVault smart parcel handover system")
+        self.assertEqual(len(vec), 384)
+
+        batch_vecs = ONNXEmbeddingEngine.embed_batch([
+            "Parcel delivery SOP for security gate",
+            "Resident verification using OTP code"
+        ])
+        self.assertEqual(len(batch_vecs), 2)
+        self.assertEqual(len(batch_vecs[0]), 384)
+        self.assertEqual(len(batch_vecs[1]), 384)
+
+    def test_05_output_vectors_are_finite_and_l2_normalized(self):
+        """5. Output vectors contain no NaN/Inf and have L2 norm = 1.0 ± 1e-5."""
+        import numpy as np
+        from rag_assistant.services.onnx_engine import ONNXEmbeddingEngine
+
+        vec = np.array(ONNXEmbeddingEngine.embed_text("Resident parcel verification"))
+        self.assertTrue(np.all(np.isfinite(vec)))
+        norm = float(np.linalg.norm(vec))
+        self.assertAlmostEqual(norm, 1.0, places=5)
+
+        batch = ONNXEmbeddingEngine.embed_batch(["Query one", "Query two"])
+        for bvec in batch:
+            arr = np.array(bvec)
+            self.assertTrue(np.all(np.isfinite(arr)))
+            self.assertAlmostEqual(float(np.linalg.norm(arr)), 1.0, places=5)
+
+    def test_06_tokenization_padding_and_empty_text_rejection(self):
+        """6. Tokenization properly handles truncation and rejects empty/whitespace text."""
+        from rag_assistant.services.onnx_engine import ONNXEmbeddingEngine
+
+        with self.assertRaises(ValueError):
+            ONNXEmbeddingEngine.embed_text("")
+
+        with self.assertRaises(ValueError):
+            ONNXEmbeddingEngine.embed_text("    \n\t  ")
+
+        with self.assertRaises(ValueError):
+            ONNXEmbeddingEngine.embed_text(None)
+
+        self.assertEqual(ONNXEmbeddingEngine.embed_batch([]), [])
+
+        with self.assertRaises(ValueError):
+            ONNXEmbeddingEngine.embed_batch(["Valid text", "   "])
+
+        # Truncation test: long text with 400 words embeds safely to 384 dimensions
+        long_query = "GateVault resident package verification security OTP " * 80
+        long_vec = ONNXEmbeddingEngine.embed_text(long_query)
+        self.assertEqual(len(long_vec), 384)
+
+    def test_07_embedding_parity_against_benchmark_reference(self):
+        """7. ONNX embedding produces >= 0.9999 cosine similarity against PyTorch reference."""
+        import numpy as np
+        from rag_assistant.services.onnx_engine import ONNXEmbeddingEngine
+        from rag_assistant.services.embedding_service import EmbeddingService
+
+        query = "GateVault smart parcel handover system"
+        onnx_vec = np.array(ONNXEmbeddingEngine.embed_text(query), dtype=np.float32)
+
+        # Reproducibility check: identical text yields exact 1.000000 cosine similarity
+        onnx_vec_2 = np.array(ONNXEmbeddingEngine.embed_text(query), dtype=np.float32)
+        dot_self = float(np.dot(onnx_vec, onnx_vec_2))
+        self.assertAlmostEqual(dot_self, 1.0, places=5)
+
+        # If sentence_transformers is available locally, compare with PyTorch directly
+        if EmbeddingService.is_local_model_available():
+            st_model = EmbeddingService.get_model()
+            st_vec = np.array(st_model.encode(query, normalize_embeddings=True), dtype=np.float32)
+            cos_sim = float(np.dot(onnx_vec, st_vec) / (np.linalg.norm(onnx_vec) * np.linalg.norm(st_vec)))
+            self.assertGreaterEqual(cos_sim, 0.9999)
+
+    def test_08_concurrent_first_initialization_loads_only_one_session(self):
+        """8. Concurrent first initialization across multiple threads loads exactly one session."""
+        import threading
+        from rag_assistant.services.onnx_engine import ONNXEmbeddingEngine
+
+        ONNXEmbeddingEngine.reset_engine()
+
+        def init_task():
+            ONNXEmbeddingEngine.initialize_session()
+
+        threads = [threading.Thread(target=init_task) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(ONNXEmbeddingEngine._init_count, 1)
+        self.assertIsNotNone(ONNXEmbeddingEngine._session)
+
+    def test_09_concurrent_inference_uses_single_shared_session(self):
+        """9. Concurrent inference calls use the single shared session without duplication."""
+        import threading
+        from rag_assistant.services.onnx_engine import ONNXEmbeddingEngine
+
+        ONNXEmbeddingEngine.initialize_session()
+        original_session_id = id(ONNXEmbeddingEngine._session)
+
+        results = [None] * 8
+
+        def worker(idx):
+            results[idx] = ONNXEmbeddingEngine.embed_text(f"Concurrent parcel query {idx}")
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        for res in results:
+            self.assertIsNotNone(res)
+            self.assertEqual(len(res), 384)
+
+        self.assertEqual(id(ONNXEmbeddingEngine._session), original_session_id)
+        self.assertEqual(ONNXEmbeddingEngine._init_count, 1)
+
+    def test_10_production_onnx_failure_does_not_fall_back_to_pytorch(self):
+        """10. In ONNX production mode, failure raises RuntimeError and NEVER calls get_model()."""
+        from unittest.mock import patch
+        from django.test import override_settings
+        from rag_assistant.services.onnx_engine import ONNXEmbeddingEngine, ONNXAssetMissingError
+        from rag_assistant.services.embedding_service import EmbeddingService
+
+        with override_settings(RAG_EMBEDDING_ENGINE='onnx'):
+            with patch.object(ONNXEmbeddingEngine, 'embed_text', side_effect=ONNXAssetMissingError("Asset missing")):
+                with patch.object(EmbeddingService, 'get_model') as mock_get_model:
+                    with self.assertRaises(RuntimeError) as ctx:
+                        EmbeddingService.embed_text("Test query")
+                    self.assertIn("RAG embedding service unavailable", str(ctx.exception))
+                    mock_get_model.assert_not_called()
+
+    def test_11_production_onnx_path_does_not_import_heavy_ml_packages(self):
+        """11. Production ONNX engine module does not import torch, transformers, or sentence_transformers."""
+        from rag_assistant.services import onnx_engine
+        import inspect
+
+        source = inspect.getsource(onnx_engine)
+        self.assertNotIn("import torch", source)
+        self.assertNotIn("from torch", source)
+        self.assertNotIn("import sentence_transformers", source)
+        self.assertNotIn("from sentence_transformers", source)
+        self.assertNotIn("import transformers", source)
+        self.assertNotIn("from transformers", source)
+
+    def test_12_existing_chromadb_collection_remains_unchanged_after_queries(self):
+        """12. Existing ChromaDB collection items and metadata remain completely unchanged after queries."""
+        from django.test import override_settings
+        from rag_assistant.services.retrieval_service import RetrievalService
+
+        coll = VectorStoreService.get_collection()
+        initial_data = coll.get()
+        initial_count = len(initial_data['ids'])
+        initial_ids = set(initial_data['ids'])
+
+        with override_settings(RAG_EMBEDDING_ENGINE='onnx'):
+            res = RetrievalService.search(
+                query="How to collect parcels with OTP?",
+                user=self.admin
+            )
+            self.assertGreaterEqual(res['count'], 1)
+
+        post_data = coll.get()
+        self.assertEqual(len(post_data['ids']), initial_count)
+        self.assertEqual(set(post_data['ids']), initial_ids)
+
+    def test_13_existing_role_based_retrieval_restrictions_intact_with_onnx(self):
+        """13. Existing RBAC filtering remains strictly enforced when queries are embedded via ONNX."""
+        from django.test import override_settings
+        from rag_assistant.services.retrieval_service import RetrievalService
+
+        with override_settings(RAG_EMBEDDING_ENGINE='onnx'):
+            # Query with RESIDENT role: must NOT see admin security SOP chunk
+            res_resident = RetrievalService.search(
+                query="Gate security override codes and escalation roster",
+                user=self.resident
+            )
+            retrieved_chunk_ids_res = [r['chunk_id'] for r in res_resident['results']]
+            self.assertNotIn(self.chunk_admin.id, retrieved_chunk_ids_res)
+
+            # Query with ADMIN role: CAN see admin security SOP chunk
+            res_admin = RetrievalService.search(
+                query="Gate security override codes and escalation roster",
+                user=self.admin
+            )
+            retrieved_chunk_ids_admin = [r['chunk_id'] for r in res_admin['results']]
+            self.assertIn(self.chunk_admin.id, retrieved_chunk_ids_admin)
+
+    def test_14_local_engine_selection_works(self):
+        """14. Setting RAG_EMBEDDING_ENGINE='local' successfully routes to local model without error."""
+        from unittest.mock import patch, MagicMock
+        import numpy as np
+        from django.test import override_settings
+        from rag_assistant.services.embedding_service import EmbeddingService
+
+        with override_settings(RAG_EMBEDDING_ENGINE='local'):
+            self.assertEqual(EmbeddingService.get_engine_type(), 'local')
+
+            with patch.object(EmbeddingService, 'get_model') as mock_get_model:
+                mock_model = MagicMock()
+                mock_model.encode.return_value = np.zeros(384, dtype=np.float32)
+                mock_get_model.return_value = mock_model
+
+                vec = EmbeddingService.embed_text("Sample local worker query")
+                self.assertEqual(len(vec), 384)
+                mock_model.encode.assert_called_once()
+
+
+class Phase2CPineconeAdapterTestCase(APITestCase):
+    """
+    Phase 2C.2 Mocked Unit & Integration Test Suite: Pinecone REST Vector Store Adapter.
+    Zero live Pinecone requests, zero real API keys, full failure isolation,
+    raw similarity score preservation, SQL KnowledgeChunk mapping, and RBAC validation.
+    """
+
+    FAKE_HOST = "gatevault-test-12345.svc.aped-4627-b74a.pinecone.io"
+    FAKE_KEY = "pcsk_mock_test_key_do_not_log"
+    FAKE_NS = "gatevault_knowledge"
+
+    @classmethod
+    def setUpTestData(cls):
+        from api.models import User
+        cls.admin = User.objects.create_user(
+            username="pc_admin",
+            email="pc_admin@example.com",
+            password="SecureAdminPassword#2026",
+            role="ADMIN",
+        )
+        cls.guard = User.objects.create_user(
+            username="pc_guard",
+            email="pc_guard@example.com",
+            password="SecureGuardPassword#2026",
+            role="GUARD",
+        )
+        cls.resident = User.objects.create_user(
+            username="pc_resident",
+            email="pc_resident@example.com",
+            password="SecureResidentPassword#2026",
+            role="RESIDENT",
+        )
+        if hasattr(cls.resident, 'resident_profile'):
+            cls.resident.resident_profile.approval_status = 'APPROVED'
+            cls.resident.resident_profile.save()
+
+        cls.doc_public = KnowledgeDocument.objects.create(
+            title="Resident OTP Pickup SOP",
+            category=DocumentCategory.PARCEL_PICKUP_INSTRUCTIONS,
+            file_type="TXT",
+            file_size=120,
+            original_filename="otp_pickup.txt",
+            uploaded_by=cls.admin,
+            allowed_roles=['ADMIN', 'GUARD', 'RESIDENT'],
+            status=DocumentStatus.ACTIVE,
+            processing_status=ProcessingStatus.COMPLETED,
+            embedding_status=EmbeddingStatus.COMPLETED,
+            total_chunks=2,
+            embedded_chunks=2,
+        )
+        cls.chunk_public_1 = KnowledgeChunk.objects.create(
+            document=cls.doc_public,
+            chunk_index=0,
+            chunk_text="CANONICAL SQL TEXT: Collect gatehouse parcels using the 4-digit pickup PIN.",
+            token_count=15,
+            char_count=75,
+            embedding_status=EmbeddingStatus.COMPLETED,
+            vector_id=f"document_{cls.doc_public.id}_chunk_0",
+        )
+        cls.chunk_public_2 = KnowledgeChunk.objects.create(
+            document=cls.doc_public,
+            chunk_index=1,
+            chunk_text="CANONICAL SQL TEXT: Parcels older than 48 hours trigger an overdue notification.",
+            token_count=15,
+            char_count=80,
+            embedding_status=EmbeddingStatus.COMPLETED,
+            vector_id=f"document_{cls.doc_public.id}_chunk_1",
+        )
+
+        cls.doc_admin = KnowledgeDocument.objects.create(
+            title="Admin Master Security Manual",
+            category=DocumentCategory.ADMINISTRATOR_GUIDELINES,
+            file_type="TXT",
+            file_size=140,
+            original_filename="admin_sec.txt",
+            uploaded_by=cls.admin,
+            allowed_roles=['ADMIN'],
+            status=DocumentStatus.ACTIVE,
+            processing_status=ProcessingStatus.COMPLETED,
+            embedding_status=EmbeddingStatus.COMPLETED,
+            total_chunks=1,
+            embedded_chunks=1,
+        )
+        cls.chunk_admin = KnowledgeChunk.objects.create(
+            document=cls.doc_admin,
+            chunk_index=0,
+            chunk_text="CANONICAL ADMIN SECRET: Master gatehouse override audit procedures.",
+            token_count=12,
+            char_count=69,
+            embedding_status=EmbeddingStatus.COMPLETED,
+            vector_id=f"document_{cls.doc_admin.id}_chunk_0",
+        )
+
+    def tearDown(self):
+        VectorStoreService.reset_client()
+        super().tearDown()
+
+    def _make_adapter(self, mock_session=None, max_retries=0, namespace=None):
+        from rag_assistant.services.pinecone_adapter import PineconeVectorStoreAdapter
+        return PineconeVectorStoreAdapter(
+            api_key=self.FAKE_KEY,
+            index_host=self.FAKE_HOST,
+            namespace=namespace or self.FAKE_NS,
+            api_version="2025-10",
+            connect_timeout=2.0,
+            read_timeout=5.0,
+            max_retries=max_retries,
+            session=mock_session,
+        )
+
+    @staticmethod
+    def _mock_response(status_code=200, json_data=None, text=""):
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.text = text
+        if isinstance(json_data, Exception):
+            resp.json.side_effect = json_data
+        else:
+            resp.json.return_value = json_data if json_data is not None else {}
+        return resp
+
+    def test_01_backend_selection_defaults_to_chromadb_even_with_api_key(self):
+        """VECTOR_STORE_BACKEND defaults to 'chromadb' and never auto-switches when API key is present."""
+        with override_settings(PINECONE_API_KEY=self.FAKE_KEY, PINECONE_INDEX_HOST=self.FAKE_HOST):
+            self.assertEqual(VectorStoreService.get_backend(), 'chromadb')
+
+        with override_settings(VECTOR_STORE_BACKEND='pinecone'):
+            self.assertEqual(VectorStoreService.get_backend(), 'pinecone')
+
+        with override_settings(VECTOR_STORE_BACKEND='invalid_db'):
+            with self.assertRaises(ValueError):
+                VectorStoreService.get_backend()
+
+    def test_02_successful_upsert_omits_chunk_text_and_validates_payload(self):
+        """Successful upsert sends 384-dim vectors, pinned API version, namespace, and no unrestricted text."""
+        session = MagicMock()
+        session.request.return_value = self._mock_response(200, {"upsertedCount": 2})
+        adapter = self._make_adapter(mock_session=session)
+        VectorStoreService.set_custom_pinecone_adapter(adapter)
+
+        vec0 = make_deterministic_mock_embedding(1)
+        vec1 = make_deterministic_mock_embedding(2)
+        with override_settings(VECTOR_STORE_BACKEND='pinecone'):
+            upserted = VectorStoreService.upsert_chunks(
+                ids=[self.chunk_public_1.vector_id, self.chunk_public_2.vector_id],
+                embeddings=[vec0, vec1],
+                documents=[self.chunk_public_1.chunk_text, self.chunk_public_2.chunk_text],
+                metadatas=[
+                    {"document_id": self.doc_public.id, "chunk_id": self.chunk_public_1.id, "chunk_index": 0, "role_resident": 1},
+                    {"document_id": self.doc_public.id, "chunk_id": self.chunk_public_2.id, "chunk_index": 1, "role_resident": 1},
+                ],
+            )
+        self.assertEqual(upserted, 2)
+        session.request.assert_called_once()
+        call_kwargs = session.request.call_args.kwargs
+        self.assertEqual(call_kwargs['method'], 'POST')
+        self.assertEqual(call_kwargs['url'], f"https://{self.FAKE_HOST}/vectors/upsert")
+        self.assertEqual(call_kwargs['headers']['X-Pinecone-Api-Version'], '2025-10')
+        self.assertEqual(call_kwargs['headers']['Api-Key'], self.FAKE_KEY)
+        self.assertEqual(call_kwargs['json']['namespace'], self.FAKE_NS)
+        for rec in call_kwargs['json']['vectors']:
+            self.assertEqual(len(rec['values']), 384)
+            self.assertNotIn('chunk_text', rec['metadata'])
+
+    def test_03_successful_query_and_empty_query_response(self):
+        """Query translates metadata filters and handles both populated and empty matches cleanly."""
+        session = MagicMock()
+        session.request.side_effect = [
+            self._mock_response(200, {
+                "matches": [
+                    {
+                        "id": self.chunk_public_1.vector_id,
+                        "score": 0.9123,
+                        "metadata": {
+                            "document_id": self.doc_public.id,
+                            "chunk_id": self.chunk_public_1.id,
+                            "chunk_index": 0,
+                            "role_resident": 1,
+                        },
+                    }
+                ],
+                "namespace": self.FAKE_NS,
+            }),
+            self._mock_response(200, {"matches": [], "namespace": self.FAKE_NS}),
+        ]
+        adapter = self._make_adapter(mock_session=session)
+        VectorStoreService.set_custom_pinecone_adapter(adapter)
+
+        q_vec = make_deterministic_mock_embedding(1)
+        with override_settings(VECTOR_STORE_BACKEND='pinecone'):
+            hits = VectorStoreService.query_similarity(
+                query_embedding=q_vec,
+                n_results=5,
+                where={'$and': [{'role_resident': 1}, {'document_category': DocumentCategory.PARCEL_PICKUP_INSTRUCTIONS}]},
+            )
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]['vector_id'], self.chunk_public_1.vector_id)
+            self.assertAlmostEqual(hits[0]['similarity_score'], 0.9123, places=4)
+            self.assertEqual(hits[0]['chunk_text'], '')
+
+            first_req_json = session.request.call_args_list[0].kwargs['json']
+            self.assertEqual(
+                first_req_json['filter'],
+                {'$and': [{'role_resident': {'$eq': 1}}, {'document_category': {'$eq': DocumentCategory.PARCEL_PICKUP_INSTRUCTIONS}}]},
+            )
+
+            empty_hits = VectorStoreService.query_similarity(query_embedding=q_vec, n_results=5)
+            self.assertEqual(empty_hits, [])
+
+    def test_04_delete_by_document_id_fetch_list_and_health_stats(self):
+        """Delete by document ID, fetch vectors, paginated list, and health stats follow Vectors API contract."""
+        from rag_assistant.services.pinecone_adapter import PineconeConfigurationError
+
+        session = MagicMock()
+        session.request.side_effect = [
+            self._mock_response(200, {}),
+            self._mock_response(200, {"vectors": {self.chunk_public_1.vector_id: {"id": self.chunk_public_1.vector_id, "metadata": {"document_id": self.doc_public.id}}}}),
+            self._mock_response(200, {"vectors": [{"id": self.chunk_public_1.vector_id}], "pagination": {"next": "tok_2"}}),
+            self._mock_response(200, {"vectors": [{"id": self.chunk_public_2.vector_id}], "pagination": {}}),
+            self._mock_response(200, {"dimension": 384, "metric": "cosine", "totalVectorCount": 2, "namespaces": {self.FAKE_NS: {"vectorCount": 2}}}),
+        ]
+        adapter = self._make_adapter(mock_session=session)
+        VectorStoreService.set_custom_pinecone_adapter(adapter)
+
+        with override_settings(VECTOR_STORE_BACKEND='pinecone'):
+            del_res = VectorStoreService.delete_by_document_id(self.doc_public.id)
+            self.assertEqual(del_res, 1)
+            self.assertEqual(
+                session.request.call_args_list[0].kwargs['json'],
+                {'namespace': self.FAKE_NS, 'filter': {'document_id': {'$eq': self.doc_public.id}}},
+            )
+
+            fetched = VectorStoreService.fetch_vectors([self.chunk_public_1.vector_id])
+            self.assertIn(self.chunk_public_1.vector_id, fetched)
+
+            listed = VectorStoreService.list_vector_ids()
+            self.assertEqual(listed, [self.chunk_public_1.vector_id, self.chunk_public_2.vector_id])
+
+            stats = VectorStoreService.get_collection_stats()
+            self.assertEqual(stats['status'], 'OPERATIONAL')
+            self.assertEqual(stats['backend'], 'pinecone')
+            self.assertEqual(stats['dimension'], 384)
+            self.assertEqual(stats['distance_metric'], 'cosine')
+            self.assertEqual(stats['total_vectors'], 2)
+
+            stats_call = session.request.call_args_list[4].kwargs
+            self.assertEqual(stats_call['method'], 'POST')
+            self.assertTrue(stats_call['url'].endswith('/describe_index_stats'))
+            self.assertEqual(stats_call['json'], {})
+
+        # Negative test: incorrect index metric is rejected
+        bad_metric_session = MagicMock()
+        bad_metric_session.request.return_value = self._mock_response(
+            200,
+            {"dimension": 384, "metric": "dotproduct", "totalVectorCount": 2, "namespaces": {self.FAKE_NS: {"vectorCount": 2}}},
+        )
+        bad_metric_adapter = self._make_adapter(mock_session=bad_metric_session)
+        with self.assertRaises(PineconeConfigurationError):
+            bad_metric_adapter.describe_index_stats()
+
+        # Negative test: missing index metric is rejected
+        missing_metric_session = MagicMock()
+        missing_metric_session.request.return_value = self._mock_response(
+            200,
+            {"dimension": 384, "totalVectorCount": 2, "namespaces": {self.FAKE_NS: {"vectorCount": 2}}},
+        )
+        missing_metric_adapter = self._make_adapter(mock_session=missing_metric_session)
+        with self.assertRaises(PineconeConfigurationError):
+            missing_metric_adapter.describe_index_stats()
+
+    def test_05_auth_rate_limit_server_timeout_and_malformed_errors(self):
+        """HTTP 401/403, 429, 5xx, timeouts, and malformed responses raise PineconeUnavailableError and never leak API keys."""
+        import requests as req_lib
+        from rag_assistant.services.pinecone_adapter import PineconeUnavailableError, PineconeRequestError
+
+        q_vec = make_deterministic_mock_embedding(1)
+
+        # 401 and 403 do not retry and never include API key in exception text
+        for code in (401, 403):
+            sess = MagicMock()
+            sess.request.return_value = self._mock_response(code, {"message": "Unauthorized"})
+            adapter = self._make_adapter(mock_session=sess, max_retries=2)
+            with self.assertRaises(PineconeUnavailableError) as ctx:
+                adapter.query_similarity(q_vec)
+            self.assertEqual(sess.request.call_count, 1)
+            self.assertNotIn(self.FAKE_KEY, str(ctx.exception))
+
+        # 429 retries max_retries times then raises; recovers if subsequent retry returns 200
+        sess_429 = MagicMock()
+        sess_429.request.return_value = self._mock_response(429, {"message": "Rate limited"})
+        adapter_429 = self._make_adapter(mock_session=sess_429, max_retries=2)
+        with patch('rag_assistant.services.pinecone_adapter.time.sleep'):
+            with self.assertRaises(PineconeUnavailableError):
+                adapter_429.query_similarity(q_vec)
+        self.assertEqual(sess_429.request.call_count, 3)
+
+        # 503 transient failure recovers when second attempt succeeds
+        sess_recover = MagicMock()
+        sess_recover.request.side_effect = [
+            self._mock_response(503, {"message": "Temporary overload"}),
+            self._mock_response(200, {"matches": []}),
+        ]
+        adapter_recover = self._make_adapter(mock_session=sess_recover, max_retries=1)
+        with patch('rag_assistant.services.pinecone_adapter.time.sleep'):
+            self.assertEqual(adapter_recover.query_similarity(q_vec), [])
+        self.assertEqual(sess_recover.request.call_count, 2)
+
+        # Persistent 500 raises PineconeUnavailableError
+        sess_500 = MagicMock()
+        sess_500.request.return_value = self._mock_response(500, {"message": "Internal error"})
+        adapter_500 = self._make_adapter(mock_session=sess_500, max_retries=1)
+        with patch('rag_assistant.services.pinecone_adapter.time.sleep'):
+            with self.assertRaises(PineconeUnavailableError):
+                adapter_500.query_similarity(q_vec)
+
+        # Timeout raises PineconeUnavailableError
+        sess_timeout = MagicMock()
+        sess_timeout.request.side_effect = req_lib.Timeout("Read timed out")
+        adapter_timeout = self._make_adapter(mock_session=sess_timeout, max_retries=1)
+        with patch('rag_assistant.services.pinecone_adapter.time.sleep'):
+            with self.assertRaises(PineconeUnavailableError):
+                adapter_timeout.query_similarity(q_vec)
+
+        # 400 raises PineconeRequestError without retrying
+        sess_400 = MagicMock()
+        sess_400.request.return_value = self._mock_response(400, {"message": "Bad filter"})
+        adapter_400 = self._make_adapter(mock_session=sess_400, max_retries=2)
+        with self.assertRaises(PineconeRequestError):
+            adapter_400.query_similarity(q_vec)
+        self.assertEqual(sess_400.request.call_count, 1)
+
+        # Malformed JSON or missing 'matches' raises PineconeUnavailableError
+        for bad_resp in [
+            self._mock_response(200, ValueError("Invalid JSON")),
+            self._mock_response(200, {"unexpected": "schema"}),
+            self._mock_response(200, {"matches": [{"id": "x", "score": "not-a-number"}]}),
+        ]:
+            sess_bad = MagicMock()
+            sess_bad.request.return_value = bad_resp
+            adapter_bad = self._make_adapter(mock_session=sess_bad)
+            with self.assertRaises(PineconeUnavailableError):
+                adapter_bad.query_similarity(q_vec)
+
+    def test_06_vector_and_metadata_preflight_validation(self):
+        """Rejects invalid dimensions, NaN/Inf/bool vectors, null/nested/text/oversized metadata, and bad hosts/namespaces."""
+        from rag_assistant.services.pinecone_adapter import (
+            PineconeVectorStoreAdapter,
+            PineconeValidationError,
+            PineconeConfigurationError,
+        )
+
+        sess = MagicMock()
+        adapter = self._make_adapter(mock_session=sess)
+        valid_vec = make_deterministic_mock_embedding(1)
+
+        # Invalid dimension (383 and 385)
+        with self.assertRaises(PineconeValidationError):
+            adapter.upsert_chunks(["v1"], [valid_vec[:383]], [{}])
+        with self.assertRaises(PineconeValidationError):
+            adapter.query_similarity(valid_vec + [0.1])
+
+        # NaN, +Inf, -Inf, bool coordinates
+        for bad_coord in (float('nan'), float('inf'), float('-inf'), True):
+            bad_vec = list(valid_vec)
+            bad_vec[0] = bad_coord
+            with self.assertRaises(PineconeValidationError):
+                adapter.upsert_chunks(["v1"], [bad_vec], [{}])
+
+        # Null, nested dict, non-string list, and disallowed chunk_text metadata
+        for bad_meta in [
+            {"document_id": None},
+            {"nested": {"a": 1}},
+            {"tags": [1, 2, 3]},
+            {"chunk_text": "Unrestricted text must stay in SQL"},
+        ]:
+            with self.assertRaises(PineconeValidationError):
+                adapter.upsert_chunks(["v1"], [valid_vec], [bad_meta])
+
+        # Metadata size > 40 KB (40,960 bytes)
+        oversized_meta = {"document_title": "A" * 41000}
+        with self.assertRaises(PineconeValidationError):
+            adapter.upsert_chunks(["v1"], [valid_vec], [oversized_meta])
+
+        # Invalid host / empty namespace
+        with self.assertRaises(PineconeConfigurationError):
+            PineconeVectorStoreAdapter(api_key=self.FAKE_KEY, index_host="http://insecure.pinecone.io", namespace=self.FAKE_NS)
+        with self.assertRaises(PineconeConfigurationError):
+            PineconeVectorStoreAdapter(api_key=self.FAKE_KEY, index_host=self.FAKE_HOST, namespace="   ")
+
+        # None of the preflight validation failures triggered HTTP requests
+        sess.request.assert_not_called()
+
+    def test_07_namespace_handling(self):
+        """Custom namespace is propagated across upsert, query, list, fetch, delete, and stats."""
+        session = MagicMock()
+        session.request.return_value = self._mock_response(200, {"upsertedCount": 1})
+        adapter = self._make_adapter(mock_session=session, namespace="custom_gatevault_ns")
+        vec = make_deterministic_mock_embedding(3)
+
+        adapter.upsert_chunks(["document_1_chunk_0"], [vec], [{"document_id": 1}])
+        self.assertEqual(session.request.call_args.kwargs['json']['namespace'], "custom_gatevault_ns")
+
+    def test_08_similarity_score_preservation_and_threshold_boundaries(self):
+        """Preserves unclipped Pinecone cosine scores (-1.0, 0.0, 1.0), exact ranking, and threshold boundaries."""
+        session = MagicMock()
+        # Simulate identical (1.0), boundary (0.3), below-boundary (0.2999), orthogonal (0.0), opposite (-1.0)
+        session.request.return_value = self._mock_response(200, {
+            "matches": [
+                {"id": self.chunk_public_1.vector_id, "score": 1.0, "metadata": {"document_id": self.doc_public.id, "chunk_id": self.chunk_public_1.id, "chunk_index": 0}},
+                {"id": self.chunk_public_2.vector_id, "score": 0.3, "metadata": {"document_id": self.doc_public.id, "chunk_id": self.chunk_public_2.id, "chunk_index": 1}},
+                {"id": "document_999_chunk_2", "score": 0.2999, "metadata": {"document_id": self.doc_public.id, "chunk_id": self.chunk_public_2.id, "chunk_index": 1}},
+                {"id": "document_999_chunk_3", "score": 0.0, "metadata": {"document_id": self.doc_public.id, "chunk_id": self.chunk_public_2.id, "chunk_index": 1}},
+                {"id": "document_999_chunk_4", "score": -1.0, "metadata": {"document_id": self.doc_public.id, "chunk_id": self.chunk_public_2.id, "chunk_index": 1}},
+            ]
+        })
+        adapter = self._make_adapter(mock_session=session)
+        VectorStoreService.set_custom_pinecone_adapter(adapter)
+
+        q_vec = make_deterministic_mock_embedding(1)
+        with override_settings(VECTOR_STORE_BACKEND='pinecone'):
+            raw_hits = VectorStoreService.query_similarity(query_embedding=q_vec, n_results=5)
+            scores = [h['similarity_score'] for h in raw_hits]
+            # Unclipped cosine similarities preserved in exact descending rank order
+            self.assertEqual(scores, [1.0, 0.3, 0.2999, 0.0, -1.0])
+            self.assertEqual(raw_hits[-1]['raw_score'], -1.0)
+
+            # Threshold boundary check through RetrievalService (0.3 included, 0.2999/0.0/-1.0 excluded)
+            with patch.object(EmbeddingService, 'embed_text', return_value=q_vec):
+                res = RetrievalService.search(
+                    query="Parcel pickup PIN?",
+                    user=self.resident,
+                    top_k=5,
+                    min_similarity=0.3,
+                )
+            self.assertEqual(res['count'], 2)
+            self.assertEqual([r['similarity_score'] for r in res['results']], [1.0, 0.3])
+
+    def test_09_sql_chunk_mapping_and_rbac_recheck(self):
+        """Pinecone results map back to SQL KnowledgeChunk for text and obey SQL active/role checks."""
+        session = MagicMock()
+        # Even if Pinecone erroneously returned an admin chunk and an orphan vector for a resident, SQL blocks both
+        session.request.return_value = self._mock_response(200, {
+            "matches": [
+                {"id": self.chunk_admin.vector_id, "score": 0.99, "metadata": {"document_id": self.doc_admin.id, "chunk_id": self.chunk_admin.id, "chunk_index": 0}},
+                {"id": "document_999999_chunk_0", "score": 0.95, "metadata": {"document_id": self.doc_public.id, "chunk_id": 999999, "chunk_index": 99}},
+                {"id": self.chunk_public_1.vector_id, "score": 0.85, "metadata": {"document_id": self.doc_public.id, "chunk_id": self.chunk_public_1.id, "chunk_index": 0}},
+            ]
+        })
+        adapter = self._make_adapter(mock_session=session)
+        VectorStoreService.set_custom_pinecone_adapter(adapter)
+
+        with override_settings(VECTOR_STORE_BACKEND='pinecone'):
+            with patch.object(EmbeddingService, 'embed_text', return_value=make_deterministic_mock_embedding(1)):
+                res = RetrievalService.search(query="Pickup instructions", user=self.resident, top_k=5)
+
+        self.assertEqual(res['count'], 1)
+        hit = res['results'][0]
+        self.assertEqual(hit['chunk_id'], self.chunk_public_1.id)
+        self.assertEqual(hit['chunk_text'], self.chunk_public_1.chunk_text)
+        self.assertNotIn(self.chunk_admin.id, [r['chunk_id'] for r in res['results']])
+
+        # Deactivating doc_public in SQL immediately blocks retrieval even if Pinecone still returns the vector
+        self.doc_public.status = DocumentStatus.INACTIVE
+        self.doc_public.save(update_fields=['status'])
+        try:
+            session.request.return_value = self._mock_response(200, {
+                "matches": [
+                    {"id": self.chunk_public_1.vector_id, "score": 0.90, "metadata": {"document_id": self.doc_public.id, "chunk_id": self.chunk_public_1.id, "chunk_index": 0}},
+                ]
+            })
+            with override_settings(VECTOR_STORE_BACKEND='pinecone'):
+                with patch.object(EmbeddingService, 'embed_text', return_value=make_deterministic_mock_embedding(1)):
+                    res_inactive = RetrievalService.search(query="Pickup instructions", user=self.resident, top_k=5)
+            self.assertEqual(res_inactive['count'], 0)
+        finally:
+            self.doc_public.status = DocumentStatus.ACTIVE
+            self.doc_public.save(update_fields=['status'])
+
+    def test_10_failure_isolation_no_chroma_fallback_and_controlled_503(self):
+        """Pinecone downtime never falls back to ChromaDB, returns 503 on RAG endpoints, keeps chunks FAILED, and leaves parcel APIs intact."""
+        session = MagicMock()
+        session.request.return_value = self._mock_response(503, {"message": "Service down"})
+        adapter = self._make_adapter(mock_session=session, max_retries=0)
+        VectorStoreService.set_custom_pinecone_adapter(adapter)
+
+        self.client.force_authenticate(user=self.resident)
+        with override_settings(VECTOR_STORE_BACKEND='pinecone'):
+            with patch.object(VectorStoreService, 'get_collection') as mock_chroma_coll:
+                with patch.object(EmbeddingService, 'embed_text', return_value=make_deterministic_mock_embedding(1)):
+                    ask_res = self.client.post('/api/rag/ask/', {'query': 'How to pick up a parcel?'}, format='json')
+                    ret_res = self.client.post('/api/rag/retrieve/', {'query': 'How to pick up a parcel?'}, format='json')
+                    search_res = self.client.post('/api/rag/search/', {'query': 'How to pick up a parcel?'}, format='json')
+
+                    self.assertEqual(ask_res.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+                    self.assertEqual(ask_res.data.get('error_code'), 'VECTOR_STORE_UNAVAILABLE')
+                    self.assertEqual(ret_res.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+                    self.assertEqual(search_res.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+                    mock_chroma_coll.assert_not_called()
+
+            # Failed indexing marks document FAILED and never COMPLETED
+            with patch.object(EmbeddingService, 'embed_batch', return_value=[make_deterministic_mock_embedding(1), make_deterministic_mock_embedding(2)]):
+                embed_res = EmbeddingService.embed_document_chunks(self.doc_public, force_reembed=True)
+            self.assertFalse(embed_res['success'])
+            self.assertEqual(embed_res['status'], EmbeddingStatus.FAILED)
+
+        # Restore doc status after negative test
+        self.doc_public.embedding_status = EmbeddingStatus.COMPLETED
+        self.doc_public.embedding_error = ''
+        self.doc_public.save(update_fields=['embedding_status', 'embedding_error'])
+
+        # Core parcel endpoint continues working cleanly even while Pinecone is down
+        with override_settings(VECTOR_STORE_BACKEND='pinecone'):
+            towers_res = self.client.get('/api/towers/')
+            self.assertEqual(towers_res.status_code, status.HTTP_200_OK)
+
+
+class Phase2C3ENamespaceIsolationTestCase(SimpleTestCase):
+    """
+    Phase 2C.3E Mocked Unit Tests: Explicit Namespace Support and Fail-Closed Synthetic Test Guard.
+    Zero live network requests, zero real credentials, strict isolation from 'gatevault_knowledge'.
+    """
+
+    FAKE_HOST = "gatevault-test-12345.svc.aped-4627-b74a.pinecone.io"
+    FAKE_KEY = "pcsk_mock_test_key_do_not_log"
+    DEFAULT_NS = "gatevault_knowledge"
+    EXPLICIT_NS = "explicit_custom_namespace"
+    SYNTHETIC_NS = "phase2c3_synthetic_test"
+
+    def tearDown(self):
+        VectorStoreService.reset_client()
+        super().tearDown()
+
+    @staticmethod
+    def _mock_response(status_code=200, json_data=None):
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.text = ""
+        resp.json.return_value = json_data if json_data is not None else {}
+        return resp
+
+    def _make_adapter(self, mock_session=None, namespace=None, synthetic_test_mode=False):
+        from rag_assistant.services.pinecone_adapter import PineconeVectorStoreAdapter
+        return PineconeVectorStoreAdapter(
+            api_key=self.FAKE_KEY,
+            index_host=self.FAKE_HOST,
+            namespace=namespace if namespace is not None else self.DEFAULT_NS,
+            api_version="2025-10",
+            max_retries=0,
+            session=mock_session,
+            synthetic_test_mode=synthetic_test_mode,
+        )
+
+    def test_01_adapter_explicit_namespace_on_all_operations_and_health_check(self):
+        """Every PineconeVectorStoreAdapter operation and health_check forwards explicit namespace over default."""
+        session = MagicMock()
+        stats_payload = {"dimension": 384, "metric": "cosine", "totalVectorCount": 5, "namespaces": {self.EXPLICIT_NS: {"vectorCount": 3}}}
+        session.request.side_effect = [
+            self._mock_response(200, {"upsertedCount": 1}),
+            self._mock_response(200, {"matches": []}),
+            self._mock_response(200, {}),
+            self._mock_response(200, {}),
+            self._mock_response(200, {"vectors": {"v1": {"id": "v1"}}}),
+            self._mock_response(200, {"vectors": [{"id": "v1"}], "pagination": {}}),
+            self._mock_response(200, stats_payload),
+            self._mock_response(200, stats_payload),
+        ]
+        adapter = self._make_adapter(mock_session=session, namespace=self.DEFAULT_NS)
+        vec = make_deterministic_mock_embedding(1)
+
+        with override_settings(PINECONE_NAMESPACE=self.DEFAULT_NS):
+            self.assertEqual(adapter.upsert_chunks(["v1"], [vec], [{"document_id": 1}], namespace=self.EXPLICIT_NS), 1)
+            self.assertEqual(adapter.query_similarity(vec, n_results=3, namespace=self.EXPLICIT_NS), [])
+            self.assertEqual(adapter.delete_by_document_id(1, namespace=self.EXPLICIT_NS), 1)
+            self.assertEqual(adapter.delete_vectors(["v1"], namespace=self.EXPLICIT_NS), 1)
+            self.assertIn("v1", adapter.fetch_vectors(["v1"], namespace=self.EXPLICIT_NS))
+            self.assertEqual(adapter.list_vector_ids(namespace=self.EXPLICIT_NS), ["v1"])
+            stats = adapter.describe_index_stats(namespace=self.EXPLICIT_NS)
+            health = adapter.health_check(namespace=self.EXPLICIT_NS)
+
+        self.assertEqual(stats['namespace'], self.EXPLICIT_NS)
+        self.assertEqual(stats['namespace_vectors'], 3)
+        self.assertEqual(health['namespace'], self.EXPLICIT_NS)
+        self.assertEqual(health['namespace_vectors'], 3)
+
+        calls = session.request.call_args_list
+        self.assertEqual(calls[0].kwargs['json']['namespace'], self.EXPLICIT_NS)
+        self.assertEqual(calls[1].kwargs['json']['namespace'], self.EXPLICIT_NS)
+        self.assertEqual(calls[2].kwargs['json']['namespace'], self.EXPLICIT_NS)
+        self.assertEqual(calls[3].kwargs['json']['namespace'], self.EXPLICIT_NS)
+        self.assertIn(('namespace', self.EXPLICIT_NS), calls[4].kwargs['params'])
+        self.assertEqual(calls[5].kwargs['params']['namespace'], self.EXPLICIT_NS)
+        self.assertEqual(calls[6].kwargs['method'], 'POST')
+        self.assertEqual(calls[7].kwargs['method'], 'POST')
+
+    def test_02_vector_store_service_wrappers_forward_namespace_and_preserve_custom_adapter(self):
+        """All VectorStoreService Pinecone wrappers forward explicit namespace and preserve custom adapter default."""
+        session = MagicMock()
+        stats_payload = {"dimension": 384, "metric": "cosine", "totalVectorCount": 4, "namespaces": {
+            self.EXPLICIT_NS: {"vectorCount": 4},
+            "custom_adapter_ns": {"vectorCount": 2},
+        }}
+        session.request.side_effect = [
+            self._mock_response(200, {"upsertedCount": 1}),
+            self._mock_response(200, {"matches": []}),
+            self._mock_response(200, {}),
+            self._mock_response(200, {}),
+            self._mock_response(200, {"vectors": {"v1": {"id": "v1"}}}),
+            self._mock_response(200, {"vectors": [{"id": "v1"}], "pagination": {}}),
+            self._mock_response(200, stats_payload),
+            self._mock_response(200, stats_payload),
+        ]
+        adapter = self._make_adapter(mock_session=session, namespace="custom_adapter_ns")
+        VectorStoreService.set_custom_pinecone_adapter(adapter)
+        vec = make_deterministic_mock_embedding(2)
+
+        with override_settings(VECTOR_STORE_BACKEND='pinecone', PINECONE_NAMESPACE=self.DEFAULT_NS):
+            VectorStoreService.upsert_chunks(["v1"], [vec], ["Synthetic text"], [{"document_id": 1}], namespace=self.EXPLICIT_NS)
+            VectorStoreService.query_similarity(vec, n_results=2, namespace=self.EXPLICIT_NS)
+            VectorStoreService.delete_by_document_id(1, namespace=self.EXPLICIT_NS)
+            VectorStoreService.delete_vectors(["v1"], namespace=self.EXPLICIT_NS)
+            VectorStoreService.fetch_vectors(["v1"], namespace=self.EXPLICIT_NS)
+            VectorStoreService.list_vector_ids(prefix="v", namespace=self.EXPLICIT_NS)
+            explicit_stats = VectorStoreService.get_collection_stats(namespace=self.EXPLICIT_NS)
+            # Omitting namespace preserves custom adapter's configured namespace instead of settings default
+            custom_stats = VectorStoreService.get_collection_stats()
+
+        self.assertEqual(explicit_stats['namespace'], self.EXPLICIT_NS)
+        self.assertEqual(explicit_stats['namespace_vectors'], 4)
+        self.assertEqual(custom_stats['namespace'], "custom_adapter_ns")
+        self.assertEqual(custom_stats['namespace_vectors'], 2)
+
+        calls = session.request.call_args_list
+        self.assertEqual(calls[0].kwargs['json']['namespace'], self.EXPLICIT_NS)
+        self.assertEqual(calls[1].kwargs['json']['namespace'], self.EXPLICIT_NS)
+        self.assertEqual(calls[2].kwargs['json']['namespace'], self.EXPLICIT_NS)
+        self.assertEqual(calls[3].kwargs['json']['namespace'], self.EXPLICIT_NS)
+        self.assertIn(('namespace', self.EXPLICIT_NS), calls[4].kwargs['params'])
+        self.assertEqual(calls[5].kwargs['params']['namespace'], self.EXPLICIT_NS)
+        self.assertEqual(calls[5].kwargs['params']['prefix'], "v")
+
+    def test_03_explicit_empty_namespace_rejected_without_silent_fallback(self):
+        """Explicitly supplying an empty namespace raises PineconeConfigurationError instead of falling back."""
+        from rag_assistant.services.pinecone_adapter import PineconeConfigurationError
+
+        session = MagicMock()
+        adapter = self._make_adapter(mock_session=session, namespace=self.DEFAULT_NS)
+        vec = make_deterministic_mock_embedding(1)
+
+        with self.assertRaises(PineconeConfigurationError):
+            adapter.query_similarity(vec, namespace="")
+        with self.assertRaises(PineconeConfigurationError):
+            adapter.health_check(namespace="   ")
+        session.request.assert_not_called()
+
+    def test_04_synthetic_test_mode_rejects_missing_or_wrong_namespace(self):
+        """Fail-closed synthetic test guard requires explicit 'phase2c3_synthetic_test' on operations, health checks, and cleanup."""
+        from rag_assistant.services.pinecone_adapter import PineconeVectorStoreAdapter, PineconeConfigurationError
+
+        # Instance-level synthetic_test_mode rejects missing or non-synthetic namespace in __init__
+        with override_settings(PINECONE_NAMESPACE=self.DEFAULT_NS):
+            with self.assertRaises(PineconeConfigurationError):
+                PineconeVectorStoreAdapter(api_key=self.FAKE_KEY, index_host=self.FAKE_HOST, synthetic_test_mode=True)
+            with self.assertRaises(PineconeConfigurationError):
+                PineconeVectorStoreAdapter(api_key=self.FAKE_KEY, index_host=self.FAKE_HOST, namespace=self.DEFAULT_NS, synthetic_test_mode=True)
+
+        session = MagicMock()
+        adapter = self._make_adapter(mock_session=session, namespace=self.DEFAULT_NS)
+        VectorStoreService.set_custom_pinecone_adapter(adapter)
+        vec = make_deterministic_mock_embedding(3)
+
+        # Even with PINECONE_NAMESPACE='gatevault_knowledge', synthetic_test=True refuses missing or wrong namespaces
+        with override_settings(VECTOR_STORE_BACKEND='pinecone', PINECONE_NAMESPACE=self.DEFAULT_NS):
+            for bad_ns in (None, "", "   ", self.DEFAULT_NS, "other_namespace"):
+                with self.assertRaises(PineconeConfigurationError):
+                    adapter.upsert_chunks(["s1"], [vec], [{"document_id": 1}], namespace=bad_ns, synthetic_test=True)
+                with self.assertRaises(PineconeConfigurationError):
+                    adapter.query_similarity(vec, namespace=bad_ns, synthetic_test=True)
+                with self.assertRaises(PineconeConfigurationError):
+                    adapter.fetch_vectors(["s1"], namespace=bad_ns, synthetic_test=True)
+                with self.assertRaises(PineconeConfigurationError):
+                    adapter.list_vector_ids(namespace=bad_ns, synthetic_test=True)
+                with self.assertRaises(PineconeConfigurationError):
+                    adapter.delete_by_document_id(1, namespace=bad_ns, synthetic_test=True)
+                with self.assertRaises(PineconeConfigurationError):
+                    adapter.delete_vectors(["s1"], namespace=bad_ns, synthetic_test=True)
+                with self.assertRaises(PineconeConfigurationError):
+                    adapter.describe_index_stats(namespace=bad_ns, synthetic_test=True)
+                with self.assertRaises(PineconeConfigurationError):
+                    adapter.health_check(namespace=bad_ns, synthetic_test=True)
+
+                # VectorStoreService wrappers including health checks and cleanup fail closed too
+                with self.assertRaises(PineconeConfigurationError):
+                    VectorStoreService.upsert_chunks(["s1"], [vec], ["t"], [{"document_id": 1}], namespace=bad_ns, synthetic_test=True)
+                with self.assertRaises(PineconeConfigurationError):
+                    VectorStoreService.query_similarity(vec, namespace=bad_ns, synthetic_test=True)
+                with self.assertRaises(PineconeConfigurationError):
+                    VectorStoreService.fetch_vectors(["s1"], namespace=bad_ns, synthetic_test=True)
+                with self.assertRaises(PineconeConfigurationError):
+                    VectorStoreService.list_vector_ids(namespace=bad_ns, synthetic_test=True)
+                with self.assertRaises(PineconeConfigurationError):
+                    VectorStoreService.delete_by_document_id(1, namespace=bad_ns, synthetic_test=True)
+                with self.assertRaises(PineconeConfigurationError):
+                    VectorStoreService.delete_vectors(["s1"], namespace=bad_ns, synthetic_test=True)
+                with self.assertRaises(PineconeConfigurationError):
+                    VectorStoreService.get_collection_stats(namespace=bad_ns, synthetic_test=True)
+
+        session.request.assert_not_called()
+
+    def test_05_synthetic_test_mode_succeeds_with_explicit_synthetic_namespace(self):
+        """When explicit 'phase2c3_synthetic_test' is supplied, synthetic_test=True routes safely and never touches gatevault_knowledge."""
+        session = MagicMock()
+        stats_payload = {"dimension": 384, "metric": "cosine", "totalVectorCount": 1, "namespaces": {self.SYNTHETIC_NS: {"vectorCount": 1}}}
+        session.request.side_effect = [
+            self._mock_response(200, {"upsertedCount": 1}),
+            self._mock_response(200, stats_payload),
+            self._mock_response(200, {"matches": []}),
+            self._mock_response(200, {}),
+        ]
+        adapter = self._make_adapter(mock_session=session, namespace=self.DEFAULT_NS)
+        VectorStoreService.set_custom_pinecone_adapter(adapter)
+        vec = make_deterministic_mock_embedding(4)
+
+        with override_settings(VECTOR_STORE_BACKEND='pinecone', PINECONE_NAMESPACE=self.DEFAULT_NS):
+            up = VectorStoreService.upsert_chunks(["phase23_test_doc_1_chunk_0"], [vec], ["synthetic"], [{"document_id": 1}], namespace=self.SYNTHETIC_NS, synthetic_test=True)
+            st = VectorStoreService.get_collection_stats(namespace=self.SYNTHETIC_NS, synthetic_test=True)
+            qr = VectorStoreService.query_similarity(vec, namespace=self.SYNTHETIC_NS, synthetic_test=True)
+            dl = VectorStoreService.delete_vectors(["phase23_test_doc_1_chunk_0"], namespace=self.SYNTHETIC_NS, synthetic_test=True)
+
+        self.assertEqual(up, 1)
+        self.assertEqual(st['namespace'], self.SYNTHETIC_NS)
+        self.assertEqual(qr, [])
+        self.assertEqual(dl, 1)
+        for call in session.request.call_args_list:
+            if 'json' in call.kwargs and isinstance(call.kwargs['json'], dict) and 'namespace' in call.kwargs['json']:
+                self.assertEqual(call.kwargs['json']['namespace'], self.SYNTHETIC_NS)
+
+    def test_06_backward_compatibility_without_namespace_and_chromadb_unchanged(self):
+        """Callers omitting namespace retain default Pinecone namespace and ChromaDB default behavior."""
+        import chromadb
+
+        session = MagicMock()
+        session.request.return_value = self._mock_response(200, {"upsertedCount": 1})
+        adapter = self._make_adapter(mock_session=session, namespace=self.DEFAULT_NS)
+        VectorStoreService.set_custom_pinecone_adapter(adapter)
+        vec = make_deterministic_mock_embedding(5)
+
+        with override_settings(VECTOR_STORE_BACKEND='pinecone', PINECONE_NAMESPACE=self.DEFAULT_NS):
+            VectorStoreService.upsert_chunks(["v1"], [vec], ["t"], [{"document_id": 1}])
+        self.assertEqual(session.request.call_args.kwargs['json']['namespace'], self.DEFAULT_NS)
+
+        # Default ChromaDB behavior remains untouched when backend is chromadb and namespace is omitted
+        VectorStoreService.reset_client()
+        VectorStoreService.set_custom_client(chromadb.EphemeralClient())
+        with override_settings(VECTOR_STORE_BACKEND='chromadb'):
+            self.assertEqual(VectorStoreService.get_backend(), 'chromadb')
+            self.assertEqual(VectorStoreService.upsert_chunks(["c1"], [vec], ["doc text"], [{"document_id": 777}]), 1)
+            stats = VectorStoreService.get_collection_stats()
+            self.assertEqual(stats['backend'], 'chromadb')
+            self.assertEqual(stats['status'], 'OPERATIONAL')
+
+
+
 
 

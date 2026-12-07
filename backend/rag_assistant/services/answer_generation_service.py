@@ -6,6 +6,7 @@ from django.conf import settings
 from .retrieval_service import RetrievalService
 from .context_builder import ContextBuilder
 from .llm_service import GeminiLLMService
+from .vector_store import VectorStoreUnavailableError
 from ..prompts.grounded_answer_prompt import (
     GROUNDED_SYSTEM_INSTRUCTION,
     format_reference_context,
@@ -67,6 +68,14 @@ class RAGAnswerGenerationService:
                 top_k=top_k or getattr(settings, 'RAG_RETRIEVAL_TOP_K', 5),
                 min_similarity=min_thresh
             )
+        except VectorStoreUnavailableError as e:
+            logger.error(f"Vector store unavailable during answer generation: {str(e)}")
+            return {
+                'success': False,
+                'error': 'Knowledge vector store is temporarily unavailable. Please try again later.',
+                'error_code': 'VECTOR_STORE_UNAVAILABLE',
+                'query': clean_query
+            }
         except Exception as e:
             logger.error(f"Retrieval error during answer generation: {str(e)}", exc_info=True)
             return {

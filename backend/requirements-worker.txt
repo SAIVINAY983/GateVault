@@ -1,0 +1,7 @@
+# ==============================================================================
+# GateVault Backend - Local Embedding Worker Requirements (Windows 11 Laptop)
+# Includes heavy PyTorch and SentenceTransformer for batch document processing
+# Run: python manage.py process_embeddings_worker
+# ==============================================================================
+-r requirements.txt
+sentence-transformers>=3.0.0

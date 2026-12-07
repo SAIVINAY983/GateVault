@@ -1,4 +1,4 @@
-from rest_framework import viewsets, generics, status, views, serializers
+from rest_framework import viewsets, generics, status, views, serializers, exceptions
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -87,6 +87,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
                 metadata={'lockout_seconds': remaining_seconds}
             )
             raise exceptions.Throttled(
+                wait=max(1, remaining_seconds),
                 detail=f"Too many failed login attempts. Account temporarily locked for security. Please try again in {minutes} minute(s)."
             )
 
@@ -447,16 +448,18 @@ def get_effective_delivery_policy(tower, delivery_type):
     if community_policy:
         return community_policy, False
 
+    resolved_delivery_type = delivery_type
+
     class FallbackPolicy:
         id = None
-        delivery_type = delivery_type
+        delivery_type = resolved_delivery_type
         delivery_mode = 'GATEHOUSE_ONLY'
         allow_direct_to_flat = False
         require_gatehouse_intake = True
         allow_household_receiver = True
-        require_resident_presence = (delivery_type in ['OPEN_BOX', 'HIGH_VALUE'])
-        require_extra_verification = (delivery_type in ['OPEN_BOX', 'HIGH_VALUE'])
-        bypass_storage_shelf = (delivery_type == 'FOOD')
+        require_resident_presence = (resolved_delivery_type in ['OPEN_BOX', 'HIGH_VALUE'])
+        require_extra_verification = (resolved_delivery_type in ['OPEN_BOX', 'HIGH_VALUE'])
+        bypass_storage_shelf = (resolved_delivery_type == 'FOOD')
         enable_cod_coordination = True
         description = "Standard community default policy."
         is_active = True
@@ -2856,6 +2859,13 @@ class GuardVerifyQRView(views.APIView):
             'collector': collector_name
         })
 
+        parcel_condition = 'INTACT'
+        try:
+            if parcel.inspection:
+                parcel_condition = parcel.inspection.condition
+        except Exception:
+            pass
+
         return Response({
             "verified": True,
             "token": token_input,
@@ -2871,7 +2881,7 @@ class GuardVerifyQRView(views.APIView):
             "payment_type": parcel.payment_type,
             "cod_amount": parcel.cod_amount,
             "payment_status": parcel.payment_status,
-            "condition": parcel.condition,
+            "condition": parcel_condition,
             "is_open_box": parcel.is_open_box,
             "resident_name": resident_name,
             "authorized_collector_name": collector_name,

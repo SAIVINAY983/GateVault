@@ -1,17 +1,41 @@
+# ==============================================================================
+# GateVault Backend - Production Lightweight Web Requirements (Render Free)
+# Purged: torch, torchvision, torchaudio, sentence-transformers, transformers (~1.8 GB removed)
+# Runtime Engine: ONNX Runtime FP32 + Standalone Rust Tokenizer
+# Target Memory: ~200 MB - 250 MB RSS (Fits safely under 512 MB Render Free limit)
+# ==============================================================================
+
+# Core Django & REST Framework
 django>=5.1
 djangorestframework>=3.15.0
 djangorestframework-simplejwt>=5.3.1
 django-cors-headers>=4.4.0
 python-dotenv>=1.0.0
+
+# WSGI Production Server & Static Assets
 gunicorn>=22.0.0
 whitenoise>=6.7.0
+
+# Document & Media Handlers for Parcel Management
 Pillow>=10.0.0
 reportlab>=4.0.0
 openpyxl>=3.1.0
+
+# Cloud Authentication & MySQL Driver
 google-auth>=2.0.0
 pymysql>=1.1.0
+
+# Knowledge Ingestion Document Parsers
 pymupdf>=1.24.0
 python-docx>=1.1.0
-sentence-transformers>=3.0.0
-chromadb>=0.5.0
+
+# Google Gemini LLM API (HTTPS Client)
 google-genai>=1.0.0
+
+# Vector Database Client & REST Transport
+chromadb>=0.5.0
+requests>=2.31.0
+
+# Lightweight ONNX Inference Runtime & Standalone Rust Tokenizer (Phase 2B.4)
+onnxruntime==1.32.0
+tokenizers==0.23.3

@@ -1157,10 +1157,10 @@ class AuditLog(models.Model):
     class Meta:
         ordering = ['-timestamp']
         indexes = [
-            models.Index(fields=['timestamp', 'severity']),
-            models.Index(fields=['event_type', 'timestamp']),
-            models.Index(fields=['actor_role', 'timestamp']),
-            models.Index(fields=['target_entity_type', 'target_entity_id']),
+            models.Index(fields=['timestamp', 'severity'], name='api_auditlo_timesta_d7747e_idx'),
+            models.Index(fields=['event_type', 'timestamp'], name='api_auditlo_event_t_16c891_idx'),
+            models.Index(fields=['actor_role', 'timestamp'], name='api_auditlo_actor_r_f039bb_idx'),
+            models.Index(fields=['target_entity_type', 'target_entity_id'], name='api_auditlo_target__2f5ca3_idx'),
         ]
 
     def __str__(self):
@@ -1210,8 +1210,8 @@ class SecurityAlert(models.Model):
     class Meta:
         ordering = ['-last_detected_at']
         indexes = [
-            models.Index(fields=['status', 'severity']),
-            models.Index(fields=['alert_type', 'status']),
+            models.Index(fields=['status', 'severity'], name='api_securit_status_7cf471_idx'),
+            models.Index(fields=['alert_type', 'status'], name='api_securit_alert_t_378ff2_idx'),
         ]
 
     def __str__(self):

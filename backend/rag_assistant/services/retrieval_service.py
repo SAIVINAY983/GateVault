@@ -4,7 +4,7 @@ from django.conf import settings
 from django.db.models import Q
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
-from ..models import KnowledgeDocument, DocumentStatus
+from ..models import KnowledgeDocument, KnowledgeChunk, DocumentStatus
 from .embedding_service import EmbeddingService
 from .vector_store import VectorStoreService
 
@@ -114,7 +114,7 @@ class RetrievalService:
                 'results': []
             }
 
-        # 6. Defense-in-depth: Verify against SQL database
+        # 6. Defense-in-depth: Verify against SQL database & map canonical KnowledgeChunk records
         # Ensure document is ACTIVE and user role is genuinely in allowed_roles
         doc_ids = list(set([m['document_id'] for m in raw_matches if m.get('document_id')]))
         active_docs = {
@@ -123,6 +123,16 @@ class RetrievalService:
                 status=DocumentStatus.ACTIVE
             )
         }
+
+        sql_chunks_qs = KnowledgeChunk.objects.filter(document_id__in=active_docs.keys())
+        chunks_by_id = {c.id: c for c in sql_chunks_qs}
+        chunks_by_vector_id = {
+            (c.vector_id or c.generate_vector_id()): c for c in chunks_by_id.values()
+        }
+        chunks_by_doc_idx = {
+            (c.document_id, c.chunk_index): c for c in chunks_by_id.values()
+        }
+        is_pinecone_backend = VectorStoreService.get_backend() == 'pinecone'
 
         verified_results = []
         for match in raw_matches:
@@ -135,22 +145,36 @@ class RetrievalService:
             if not is_admin and user_role not in (doc.allowed_roles or []):
                 continue
 
-            # Similarity threshold filtering
+            # Map back to canonical SQL KnowledgeChunk record
+            sql_chunk = (
+                chunks_by_id.get(match.get('chunk_id'))
+                or chunks_by_vector_id.get(match.get('vector_id'))
+                or chunks_by_doc_idx.get((doc.id, match.get('chunk_index')))
+            )
+            if is_pinecone_backend and sql_chunk is None:
+                continue
+
+            # Similarity threshold filtering (preserves unclipped score from vector store)
             effective_min_sim = min_similarity if min_similarity > 0.0 else getattr(settings, 'RAG_MIN_RELEVANCE_THRESHOLD', 0.0)
             sim_score = match.get('similarity_score', 0.0)
             if effective_min_sim > 0.0 and sim_score < effective_min_sim:
                 continue
 
+            chunk_text = sql_chunk.chunk_text if sql_chunk is not None else match.get('chunk_text', '')
+            chunk_id = sql_chunk.id if sql_chunk is not None else match.get('chunk_id')
+            chunk_index = sql_chunk.chunk_index if sql_chunk is not None else match.get('chunk_index', 0)
+            page_number = (sql_chunk.page_number or 1) if sql_chunk is not None else match.get('page_number', 1)
+
             verified_results.append({
                 'vector_id': match['vector_id'],
                 'document_id': doc.id,
-                'chunk_id': match.get('chunk_id'),
+                'chunk_id': chunk_id,
                 'document_title': doc.title,
                 'category': doc.category,
                 'category_display': doc.get_category_display(),
-                'page_number': match.get('page_number', 1),
-                'chunk_index': match.get('chunk_index', 0),
-                'chunk_text': match.get('chunk_text', ''),
+                'page_number': page_number,
+                'chunk_index': chunk_index,
+                'chunk_text': chunk_text,
                 'similarity_score': sim_score,
                 'allowed_roles': doc.allowed_roles,
                 'original_filename': doc.original_filename
